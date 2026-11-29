@@ -1,0 +1,432 @@
+// The brain of the page: which state the kiosk is in and what to send or play when something
+// happens (a message from the server, a chunk of microphone audio, a wake word, a touch).
+// It does no I/O of its own: the socket, the player and the models are passed in, so it can
+// be tested with fakes.
+//
+//   idle ──wake word / tap──▶ listening (armed: waiting for speech; then streaming) ──VAD end──▶ thinking ──audio──▶ speaking
+//     ▲                            ▲                                                                                   │
+//     └───────────── nothing heard ┴──── follow-up window after `done`, or after a `question` ◀──────────────────────────┘
+//
+// Audio of an utterance is only sent once the VAD heard speech: `start` goes out with the
+// last half second the page kept (so the first word is not cut off), then live audio, then
+// `end` when the VAD says the speaker stopped. A wake word, a tap or a follow-up window just
+// "arm" the page for that.
+import * as protocol from "./protocol.js";
+import { FrameSlicer, pcm16ToBytes, pcm16ToFloat, PcmUnpacker, rms } from "./pcm.js";
+import { Endpointer, FRAME_SAMPLES } from "./vad.js";
+import { Detector, STEP } from "./wakeword.js";
+
+export const DEFAULTS = {
+  wakeTimeoutMs: 8000, // after the wake word: how long to wait for the first word
+  tapTimeoutMs: 10000, // after a tap
+  followUpMs: 5000, // after an answer
+  questionMs: 10000, // after the agent asked something
+  questionWaitMs: 3000, // a question that is not spoken (no audio): listen after this
+  maxUtteranceMs: 30000,
+  prerollMs: 500,
+  endSilenceMs: 800,
+  threshold: 0.5, // wake word
+};
+
+const SAMPLES_PER_MS = 16;
+
+export class Controller {
+  /**
+   * `io`: {send(message), sendAudio(arrayBuffer), player: {init(rate), push(int16), flush(),
+   * clear(), resume(), busy}, timers: {setTimeout, clearTimeout}, onState(state)}
+   */
+  constructor(io, config = {}) {
+    this.io = io;
+    this.config = { ...DEFAULTS, ...config };
+    this.timers = io.timers || globalThis;
+    this.vad = null;
+    this.wake = null;
+    this.detector = new Detector({ threshold: this.config.threshold });
+    this.endpointer = new Endpointer({ endSilenceMs: this.config.endSilenceMs });
+    this.unpacker = new PcmUnpacker();
+    this.slicerVad = new FrameSlicer(FRAME_SAMPLES);
+    this.slicerWake = new FrameSlicer(STEP);
+    this.preroll = [];
+    this.prerollSamples = 0;
+    this.vadChain = Promise.resolve();
+    this.wakeChain = Promise.resolve();
+    this.wakeBacklog = 0;
+    this.wakeWasOn = false;
+    this.epoch = 0;
+    this.timer = null;
+    this.maxTimer = null;
+    this.questionTimer = null;
+    this.armed = false;
+    this.streaming = false;
+    this.muted = false;
+    this.resetAnswer();
+    this.state = {
+      link: "connecting",
+      linkText: "",
+      phase: "idle",
+      listenKind: null,
+      speech: false, // the VAD hears speech right now
+      level: 0,
+      agent: "",
+      device: "",
+      transcript: "",
+      answer: "",
+      tool: "",
+      question: null,
+      approval: null,
+      notice: "",
+      wakeScore: 0,
+      wake: "off", // off | loading | ready | error
+      vad: "off",
+    };
+  }
+
+  // ---- state ----------------------------------------------------------------------------
+
+  set(patch) {
+    Object.assign(this.state, patch);
+    this.io.onState({ ...this.state });
+  }
+
+  resetAnswer() {
+    this.doneReceived = false;
+    this.heard = false; // some text or audio of the current answer arrived
+    this.audioOpen = false;
+  }
+
+  setWake(wake) {
+    this.wake = wake;
+    this.wakeWasOn = false;
+    this.set({ wake: wake ? "ready" : "off" });
+  }
+
+  setVad(vad) {
+    this.vad = vad;
+  }
+
+  setThreshold(value) {
+    this.config.threshold = value;
+    this.detector.threshold = value;
+  }
+
+  // ---- the link ---------------------------------------------------------------------------
+
+  /** The socket's status changed. */
+  onLink(link, text = "") {
+    if (link === "online") {
+      this.set({ link, linkText: "" });
+      return;
+    }
+    // Whatever was going on is lost with the connection.
+    this.stopEverything();
+    this.set({ link, linkText: text, phase: "idle", listenKind: null, question: null, approval: null, notice: "", tool: "" });
+  }
+
+  stopEverything() {
+    this.clearTimers();
+    this.armed = false;
+    this.streaming = false;
+    this.muted = false;
+    this.preroll = [];
+    this.prerollSamples = 0;
+    this.epoch++;
+    this.resetAnswer();
+    this.io.player.clear();
+  }
+
+  clearTimers() {
+    for (const name of ["timer", "maxTimer", "questionTimer"]) {
+      this.timers.clearTimeout(this[name]);
+      this[name] = null;
+    }
+  }
+
+  // ---- messages of the server ---------------------------------------------------------------
+
+  handleMessage(message) {
+    switch (message.type) {
+      case "ready":
+        this.io.player.init(message.tts_sample_rate);
+        this.set({ agent: message.agent || "", device: message.device || "" });
+        break;
+      case "transcript":
+        this.muted = false;
+        this.set({ transcript: message.text || "" });
+        break;
+      case "text":
+        if (this.muted) break;
+        this.heard = true;
+        this.set({ answer: this.state.answer + (message.text || "") });
+        break;
+      case "tool":
+        if (this.muted || message.agent) break; // a subagent's call is not what the screen shows
+        this.set({ tool: message.status === "running" ? message.title || message.name || "" : "" });
+        break;
+      case "question":
+        this.onQuestion(message);
+        break;
+      case "approval":
+        if (message.status) this.set({ approval: this.state.approval?.id === message.id ? null : this.state.approval });
+        else this.set({ approval: { id: message.id, name: message.name, title: message.title, args: message.args } });
+        break;
+      case "audio_start":
+        if (this.muted) break;
+        this.audioOpen = true;
+        this.heard = true;
+        if (this.state.phase === "thinking") this.set({ phase: "speaking", tool: "" });
+        break;
+      case "audio_end":
+        if (this.muted) break;
+        this.audioOpen = false;
+        this.io.player.flush();
+        break;
+      case "done":
+        this.muted = false;
+        this.doneReceived = true;
+        this.set({ tool: "" });
+        this.maybeFinish();
+        break;
+      case "note":
+        if (message.text === "stopped") {
+          this.muted = false;
+          if (!this.armed && !this.streaming) this.set({ phase: "idle", tool: "" });
+        } else {
+          this.set({ notice: message.text || "" });
+        }
+        break;
+      case "error":
+        this.set({ notice: message.text || "error" });
+        break;
+      default:
+        break;
+    }
+  }
+
+  /** Binary frame: PCM16 of the spoken answer. */
+  handleAudio(buffer) {
+    if (this.muted) return;
+    const samples = this.unpacker.push(buffer);
+    if (!samples.length) return;
+    this.io.player.push(samples);
+    this.heard = true;
+    if (this.state.phase === "thinking") this.set({ phase: "speaking", tool: "" });
+  }
+
+  onQuestion(message) {
+    if (message.status) {
+      if (this.state.question?.id === message.id) this.set({ question: null });
+      return;
+    }
+    this.set({ question: { id: message.id, text: message.text || "", options: message.options || [] } });
+    // The question is spoken; then the page listens. If nothing is spoken, listen anyway.
+    this.timers.clearTimeout(this.questionTimer);
+    this.questionTimer = this.timers.setTimeout(() => this.maybeAskListen(), this.config.questionWaitMs);
+  }
+
+  /** The player ran dry. */
+  onDrained() {
+    this.maybeFinish();
+    this.maybeAskListen();
+  }
+
+  maybeAskListen() {
+    const { question, approval, phase } = this.state;
+    if (!question || approval || this.audioOpen || this.io.player.busy || this.armed || this.streaming) return;
+    if (phase === "listening") return;
+    this.arm("question", this.config.questionMs);
+  }
+
+  /** `done` came and the speech has been played: listen for a follow-up without wake word. */
+  maybeFinish() {
+    if (!this.doneReceived || this.audioOpen || this.io.player.busy) return;
+    const heard = this.heard;
+    this.resetAnswer();
+    if (this.state.question || this.armed || this.streaming) return;
+    if (heard) this.arm("followup", this.config.followUpMs);
+    else this.set({ phase: "idle", tool: "" });
+  }
+
+  // ---- listening ----------------------------------------------------------------------------
+
+  /** Waits for speech for `ms`; the utterance starts when the VAD hears it. */
+  arm(kind, ms) {
+    this.clearTimers();
+    this.io.player.resume?.();
+    this.armed = true;
+    this.streaming = false;
+    this.preroll = [];
+    this.prerollSamples = 0;
+    this.slicerVad.reset();
+    this.endpointer.reset();
+    this.vad?.reset();
+    const epoch = ++this.epoch;
+    this.vadChain = Promise.resolve();
+    this.set({ phase: "listening", listenKind: kind, speech: false });
+    this.timer = this.timers.setTimeout(() => {
+      if (this.epoch === epoch && this.armed && !this.streaming) this.disarm();
+    }, ms);
+    // Without a voice activity detector there is nothing to wait for: stream until a tap.
+    if (!this.vad) this.beginUtterance();
+  }
+
+  disarm() {
+    this.clearTimers();
+    this.armed = false;
+    this.streaming = false;
+    this.epoch++;
+    this.preroll = [];
+    this.prerollSamples = 0;
+    this.set({ phase: this.state.question ? "thinking" : "idle", listenKind: null, speech: false });
+  }
+
+  beginUtterance() {
+    this.clearTimers();
+    this.streaming = true;
+    this.resetAnswer();
+    this.io.send(protocol.start());
+    for (const chunk of this.preroll) this.io.sendAudio(pcm16ToBytes(chunk));
+    this.preroll = [];
+    this.prerollSamples = 0;
+    this.set({ transcript: "", answer: "", notice: "", tool: "", speech: true });
+    const epoch = this.epoch;
+    this.maxTimer = this.timers.setTimeout(() => {
+      if (this.epoch === epoch && this.streaming) this.finishUtterance();
+    }, this.config.maxUtteranceMs);
+  }
+
+  finishUtterance() {
+    if (!this.streaming) return;
+    this.clearTimers();
+    this.streaming = false;
+    this.armed = false;
+    this.epoch++;
+    this.io.send(protocol.end());
+    // A voice answer to a question closes its dialog (the server does not say so).
+    this.set({ phase: "thinking", listenKind: null, speech: false, question: null });
+  }
+
+  /** The user (or the wake word) interrupts what the agent does. */
+  cancelAnswer() {
+    this.io.send(protocol.cancel());
+    this.io.player.clear();
+    this.unpacker = new PcmUnpacker();
+    this.muted = true;
+    this.resetAnswer();
+    this.set({ question: null, approval: null, tool: "" });
+  }
+
+  busyAnswering() {
+    const { phase, question, approval } = this.state;
+    return phase === "thinking" || phase === "speaking" || !!question || !!approval;
+  }
+
+  // ---- touch ----------------------------------------------------------------------------------
+
+  /** The big button. */
+  pttTap() {
+    const { phase } = this.state;
+    if (this.state.link !== "online") return;
+    if (phase === "listening") {
+      if (this.streaming) this.finishUtterance();
+      else this.disarm();
+    } else if (phase === "thinking" || phase === "speaking") {
+      this.cancelAnswer();
+      this.disarm();
+    } else {
+      this.arm("tap", this.config.tapTimeoutMs);
+    }
+  }
+
+  /** A word of the wake model was heard. */
+  onWake(score) {
+    this.set({ wakeScore: score });
+    if (this.state.link !== "online") return;
+    if (this.busyAnswering()) this.cancelAnswer();
+    this.arm("wake", this.config.wakeTimeoutMs);
+  }
+
+  answerQuestion(text) {
+    const question = this.state.question;
+    if (!question) return;
+    this.io.send(protocol.answer(question.id, text));
+    this.timers.clearTimeout(this.questionTimer);
+    if (this.armed) this.disarm();
+    this.set({ question: null, phase: "thinking" });
+  }
+
+  decide(allow) {
+    const approval = this.state.approval;
+    if (!approval) return;
+    this.io.send(protocol.approve(approval.id, allow));
+    this.set({ approval: null });
+  }
+
+  // ---- microphone -------------------------------------------------------------------------------
+
+  /** 40 ms of the microphone as PCM16 at 16 kHz. */
+  onMic(chunk) {
+    const online = this.state.link === "online";
+    const level = rms(chunk);
+    if (this.state.phase === "listening") this.set({ level });
+    else if (this.state.level !== 0) this.set({ level: 0 });
+    if (!online) return;
+
+    if (this.streaming) {
+      this.io.sendAudio(pcm16ToBytes(chunk));
+    } else if (this.armed) {
+      this.preroll.push(chunk);
+      this.prerollSamples += chunk.length;
+      while (this.prerollSamples - this.preroll[0].length >= this.config.prerollMs * SAMPLES_PER_MS) {
+        this.prerollSamples -= this.preroll.shift().length;
+      }
+    }
+
+    if (this.armed && this.vad) {
+      const epoch = this.epoch;
+      for (const frame of this.slicerVad.push(chunk)) this.vadChain = this.vadChain.then(() => this.runVad(frame, epoch));
+    }
+
+    const wakeOn = !!this.wake && !this.armed && !this.streaming;
+    if (wakeOn && !this.wakeWasOn) {
+      this.wake.reset();
+      this.detector.reset();
+      this.slicerWake.reset();
+    }
+    this.wakeWasOn = wakeOn;
+    if (wakeOn) {
+      for (const frame of this.slicerWake.push(chunk)) {
+        if (this.wakeBacklog > 10) continue; // the CPU is behind: skip rather than lag
+        this.wakeBacklog++;
+        this.wakeChain = this.wakeChain.then(() => this.runWake(frame));
+      }
+    }
+  }
+
+  async runVad(frame, epoch) {
+    if (epoch !== this.epoch || !this.vad) return;
+    let probability;
+    try {
+      probability = await this.vad.process(pcm16ToFloat(frame));
+    } catch (error) {
+      this.set({ notice: `voice activity detection: ${error.message || error}`, vad: "error" });
+      return;
+    }
+    if (epoch !== this.epoch) return;
+    const event = this.endpointer.update(probability);
+    if (event === "start" && this.armed && !this.streaming) this.beginUtterance();
+    else if (event === "end" && this.streaming) this.finishUtterance();
+  }
+
+  async runWake(frame) {
+    try {
+      const score = await this.wake.process(frame);
+      if (this.detector.update(score) && this.state.link === "online") this.onWake(score);
+      else this.set({ wakeScore: score });
+    } catch (error) {
+      this.wake = null;
+      this.set({ notice: `wake word: ${error.message || error}`, wake: "error" });
+    } finally {
+      this.wakeBacklog--;
+    }
+  }
+}
