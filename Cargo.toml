@@ -46,5 +46,7 @@ javascript = ["dep:rquickjs", "dep:mime_guess"]
 # opt-level = "z"
 
 [dev-dependencies]
+# A WebSocket client for the tests of `/api/talk`.
+tokio-tungstenite = "0.29"
 rig-agent = { version = "0.46.0", features = ["test-utils"] }
 rig-core = { version = "0.46.0", features = ["test-utils"] }

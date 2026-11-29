@@ -18,11 +18,14 @@
 use crate::agents::{self, DEFAULT};
 use crate::config::Config;
 use crate::connections::{self, Connections, Edit};
+use crate::devices::{self, Devices};
+use crate::voice;
 use crate::factory::Factory;
 use crate::frontend::auth::{self, Auth, LoginError, SetupError};
 use crate::frontend::files::{Area, FileError};
 use crate::frontend::hook_run::{self, Job, Task};
 use crate::frontend::manager::{Enqueue, Manager};
+use crate::frontend::talk::{self, Talk};
 use crate::frontend::{ContextUsage, Event, Frontend, Question, ToolCall};
 use crate::hooks::{self, Fields, Hooks};
 use crate::tools::skills;
@@ -31,6 +34,7 @@ use crate::harness::{self, Context, Session, Setup, Toolset};
 use crate::sessions::{self, Choices, Store};
 use crate::thinking::{self, Thinking};
 use axum::body::Bytes;
+use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{Path, RawQuery, Request, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
@@ -147,6 +151,8 @@ pub struct Web {
     /// Makes the agents' setups, and runs the webhook runs next to the chat.
     factory: Arc<Factory>,
     manager: Arc<Manager>,
+    /// The voice devices (`devices.json`) and their conversations.
+    talk: Arc<Talk>,
     /// The newest release, asked for at most once per hour.
     latest: update::Latest,
 }
@@ -162,6 +168,19 @@ impl Web {
     ) -> io::Result<(Arc<Self>, Inbox)> {
         let (commands, inbox) = mpsc::unbounded_channel();
         let max = factory.config().max_parallel().unwrap_or(crate::config::DEFAULT_MAX_PARALLEL);
+        let live = broadcast::channel(4096).0;
+        let manager = Manager::new(factory.clone(), store.clone(), max);
+        let changed = live.clone();
+        let talk = Talk::new(
+            Devices::load(devices::path_for(&config_path)).map_err(io::Error::other)?,
+            factory.clone(),
+            store.clone(),
+            manager.clone(),
+            Arc::new(voice::Configured { factory: factory.clone() }),
+            Arc::new(move || {
+                let _ = changed.send(json!({"type": "sessions"}));
+            }),
+        );
         let web = Self {
             token: random_token()?,
             auth: Auth::load(auth::path_for(&config_path))?,
@@ -169,10 +188,11 @@ impl Web {
                 thinking,
                 ..Inner::default()
             }),
-            live: broadcast::channel(4096).0,
+            live,
             busy: AtomicBool::new(false),
             commands,
-            manager: Manager::new(factory.clone(), store.clone(), max),
+            manager,
+            talk,
             factory,
             store,
             cancel: Notify::new(),
@@ -449,7 +469,7 @@ pub(super) fn clip(mut text: String) -> String {
 }
 
 /// The arguments with long strings (e.g. a script) cut like tool output.
-fn clip_args(args: &Value) -> Value {
+pub(super) fn clip_args(args: &Value) -> Value {
     match args {
         Value::Object(map) => Value::Object(
             map.iter()
@@ -1001,6 +1021,47 @@ async fn hooks_delete(State(web): State<Arc<Web>>, Json(body): Json<Value>) -> R
     }
 }
 
+/// The voice devices and the agents they can talk to (never the tokens).
+async fn devices_list(State(web): State<Arc<Web>>) -> Json<Value> {
+    let agents: Vec<String> = web.factory.agents().entries().into_iter().map(|(name, _)| name).collect();
+    Json(json!({"devices": web.talk.list(), "agents": agents}))
+}
+
+/// `{"name", "agent"}` adds a device and answers with its token, which is not shown again.
+async fn devices_save(State(web): State<Arc<Web>>, Json(body): Json<Value>) -> Response {
+    let name = body["name"].as_str().unwrap_or_default().trim();
+    let agent = body["agent"].as_str().map(str::trim).filter(|a| !a.is_empty()).unwrap_or(DEFAULT);
+    if !web.factory.agents().knows(agent) {
+        return error(StatusCode::BAD_REQUEST, format!("there is no agent {agent:?}"));
+    }
+    match web.talk.create(name, agent) {
+        Ok((device, token)) => Json(json!({"device": device, "token": token})).into_response(),
+        Err(e) if e.contains("exists") => error(StatusCode::CONFLICT, e),
+        Err(e) => error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+/// Gives a device a new token; the old one stops working.
+async fn devices_token(State(web): State<Arc<Web>>, Json(body): Json<Value>) -> Response {
+    match web.talk.renew(body["name"].as_str().unwrap_or_default()) {
+        Ok(token) => Json(json!({"token": token})).into_response(),
+        Err(e) => error(StatusCode::NOT_FOUND, e),
+    }
+}
+
+async fn devices_delete(State(web): State<Arc<Web>>, Json(body): Json<Value>) -> Response {
+    match web.talk.remove(body["name"].as_str().unwrap_or_default()) {
+        Ok(()) => Json(json!({})).into_response(),
+        Err(e) => error(StatusCode::NOT_FOUND, e),
+    }
+}
+
+/// `GET /api/talk`: the voice endpoint. It has no page token: the device's own token comes in
+/// its first message, and opens nothing but this.
+async fn talk_socket(State(web): State<Arc<Web>>, socket: WebSocketUpgrade) -> Response {
+    socket.max_message_size(talk::MAX_MESSAGE).on_upgrade(move |socket| web.talk.clone().serve(socket))
+}
+
 /// The webhook runs waiting for the user's decision, oldest first, as the approvals page
 /// shows them. A run whose decision is queued no longer counts.
 async fn approvals_list(State(web): State<Arc<Web>>) -> Json<Value> {
@@ -1299,6 +1360,10 @@ fn router(web: Arc<Web>) -> Router {
         .route("/hooks/save", post(hooks_save))
         .route("/hooks/token", post(hooks_token))
         .route("/hooks/delete", post(hooks_delete))
+        .route("/devices", get(devices_list))
+        .route("/devices/save", post(devices_save))
+        .route("/devices/token", post(devices_token))
+        .route("/devices/delete", post(devices_delete))
         .route("/version", get(version))
         .route("/update", post(start_update))
         .route("/approvals", get(approvals_list))
@@ -1319,6 +1384,7 @@ fn router(web: Arc<Web>) -> Router {
         .route("/auth/setup", post(auth_setup))
         .route("/auth/login", post(auth_login))
         .route("/auth/logout", post(auth_logout))
+        .route("/talk", get(talk_socket))
         .with_state(web.clone());
     Router::new()
         .nest("/api", api)
@@ -2432,7 +2498,10 @@ mod tests {
             e["type"] == "question" && e["status"] == "pending"
         })
         .await;
-        let body = r#"{"id":"q0","answer":"blue"}"#;
+        // Question ids count up over the whole process, so the test asks for the one it got.
+        let id = log(&web).iter().find(|e| e["type"] == "question").unwrap()["id"].as_str().unwrap().to_owned();
+        let body = format!(r#"{{"id":"{id}","answer":"blue"}}"#);
+        let body = body.as_str();
         let ok = request(addr, "POST /api/answer", Some(&web.token), body).await;
         assert!(ok.starts_with("HTTP/1.1 204"), "{ok}");
         let again = request(addr, "POST /api/answer", Some(&web.token), body).await;
@@ -2855,5 +2924,109 @@ mod tests {
         let none = request(addr, "POST /api/session/view", token, r#"{"id":"1"}"#).await;
         assert!(none.starts_with("HTTP/1.1 404"), "{none}");
         let _ = std::fs::remove_dir_all(web.store.dir());
+    }
+
+    /// The JSON body of a response from [`request`].
+    fn body_of(response: &str) -> Value {
+        serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap_or_default()).unwrap_or(Value::Null)
+    }
+
+    #[tokio::test]
+    async fn devices_are_managed_through_the_api_and_tokens_are_shown_once() {
+        let (web, addr) = start(vec![]).await;
+        let (page, devices) = (Some(web.token.as_str()), "/api/devices");
+        let none = request(addr, &format!("GET {devices}"), None, "").await;
+        assert!(none.starts_with("HTTP/1.1 401"), "{none}");
+        let made = request(addr, "POST /api/devices/save", page, r#"{"name":"kitchen","agent":"default"}"#).await;
+        assert!(made.starts_with("HTTP/1.1 200"), "{made}");
+        let (device, token) = (body_of(&made)["device"].clone(), body_of(&made)["token"].as_str().unwrap().to_owned());
+        assert_eq!((device["name"].as_str(), device["agent"].as_str()), (Some("kitchen"), Some("default")));
+        assert_eq!(token.len(), 32);
+        // The list never has the token or its hash; the file has the hash only.
+        let list = request(addr, &format!("GET {devices}"), page, "").await;
+        assert!(!list.contains(&token) && !list.contains("token_hash"), "{list}");
+        let listed = body_of(&list);
+        assert_eq!(listed["devices"][0]["name"], "kitchen");
+        assert_eq!(listed["devices"][0]["connected"], false);
+        assert_eq!(listed["agents"], json!(["default"]));
+        let file = std::fs::read_to_string(web.config_path.with_file_name("devices.json")).unwrap();
+        assert!(!file.contains(&token) && file.contains(&crate::hooks::hash(&token)));
+        // Names are checked, taken names and unknown agents are refused.
+        for (body, status) in [
+            (r#"{"name":"kitchen","agent":"default"}"#, "409"),
+            (r#"{"name":"Bad Name"}"#, "400"),
+            (r#"{"name":"hall","agent":"nobody"}"#, "400"),
+        ] {
+            let response = request(addr, "POST /api/devices/save", page, body).await;
+            assert!(response.starts_with(&format!("HTTP/1.1 {status}")), "{body}: {response}");
+        }
+        // No agent means the default one.
+        let hall = request(addr, "POST /api/devices/save", page, r#"{"name":"hall"}"#).await;
+        assert_eq!(body_of(&hall)["device"]["agent"], "default");
+        // A new token replaces the old, a deleted device is gone.
+        let renewed = request(addr, "POST /api/devices/token", page, r#"{"name":"kitchen"}"#).await;
+        let new_token = body_of(&renewed)["token"].as_str().unwrap().to_owned();
+        assert_ne!(new_token, token);
+        assert!(web.talk.authenticate(&token).is_none() && web.talk.authenticate(&new_token).is_some());
+        let gone = request(addr, "POST /api/devices/delete", page, r#"{"name":"kitchen"}"#).await;
+        assert!(gone.starts_with("HTTP/1.1 200"), "{gone}");
+        for path in ["/api/devices/delete", "/api/devices/token"] {
+            let again = request(addr, &format!("POST {path}"), page, r#"{"name":"kitchen"}"#).await;
+            assert!(again.starts_with("HTTP/1.1 404"), "{again}");
+        }
+        assert_eq!(body_of(&request(addr, &format!("GET {devices}"), page, "").await)["devices"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_device_token_opens_the_talk_socket_and_nothing_else() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as Wire;
+        let model = MockCompletionModel::from_stream_turns([turn(MockStreamEvent::text("Guten Tag."))]);
+        let (web, addr) = start_with(model).await;
+        web.talk.set_voice(crate::voice::mock::MockVoice::new(&["Hallo"], crate::voice::mock::MockTts::new(24_000)));
+        let made = request(addr, "POST /api/devices/save", Some(&web.token), r#"{"name":"kitchen"}"#).await;
+        let token = body_of(&made)["token"].as_str().unwrap().to_owned();
+        // Whatever needs the page's login, the device's token is not good for.
+        let admin = [
+            "GET /api/devices", "GET /api/sessions", "GET /api/config", "GET /api/hooks", "GET /api/events",
+            "GET /api/connections", "POST /api/prompt", "POST /api/devices/save", "POST /api/devices/delete",
+            "POST /api/files/list", "GET /api/talk",
+        ];
+        for head in admin {
+            for place in [Some(token.as_str()), None] {
+                let response = request(addr, head, place, "{}").await;
+                assert!(response.starts_with("HTTP/1.1 401") || head == "GET /api/talk", "{head}: {response}");
+            }
+            let in_query = request(addr, &format!("{head}?token={token}"), None, "{}").await;
+            assert!(in_query.starts_with("HTTP/1.1 401") || head == "GET /api/talk", "{head}: {in_query}");
+        }
+        // The socket takes the device token in its hello, not the page's token or a URL.
+        let connect = || async { tokio_tungstenite::connect_async(format!("ws://{addr}/api/talk?token={token}")).await.unwrap().0 };
+        let mut ws = connect().await;
+        ws.send(Wire::Text(json!({"type": "hello", "token": web.token}).to_string().into())).await.unwrap();
+        let Some(Ok(Wire::Text(refused))) = ws.next().await else { panic!("no answer") };
+        assert!(refused.as_str().contains("unknown device token"), "{refused}");
+        let mut ws = connect().await;
+        ws.send(Wire::Text(json!({"type": "hello", "token": token}).to_string().into())).await.unwrap();
+        let Some(Ok(Wire::Text(ready))) = ws.next().await else { panic!("no ready") };
+        assert!(ready.as_str().contains("\"ready\"") && ready.as_str().contains("kitchen"), "{ready}");
+        // The device is listed as connected, and talking works through the real router.
+        assert_eq!(body_of(&request(addr, "GET /api/devices", Some(&web.token), "").await)["devices"][0]["connected"], true);
+        ws.send(Wire::Text(json!({"type": "start"}).to_string().into())).await.unwrap();
+        ws.send(Wire::Binary(vec![1, 0, 2, 0].into())).await.unwrap();
+        ws.send(Wire::Text(json!({"type": "end"}).to_string().into())).await.unwrap();
+        let mut seen = String::new();
+        while let Some(Ok(message)) = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap() {
+            if let Wire::Text(text) = message {
+                seen.push_str(text.as_str());
+                if text.as_str().contains("\"done\"") {
+                    break;
+                }
+            }
+        }
+        assert!(seen.contains("Guten Tag.") && seen.contains("audio_start"), "{seen}");
+        // The conversation is a session in the chat's list.
+        let sessions = request(addr, "GET /api/sessions", Some(&web.token), "").await;
+        assert!(sessions.contains("talk: kitchen"), "{sessions}");
     }
 }

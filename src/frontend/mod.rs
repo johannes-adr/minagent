@@ -11,6 +11,7 @@ mod auth;
 mod files;
 mod hook_run;
 mod manager;
+pub mod talk;
 pub mod tui;
 pub mod web;
 
