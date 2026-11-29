@@ -92,6 +92,14 @@
     const path = `${id}/SKILL.md`;
     change(async () => { await fs.write(root, path, fs.skillTemplate(id)); await open(path); });
   }
+  function newAgent() {
+    const name = prompt("Name of the new agent (lowercase letters, digits, - and _)");
+    if (!name?.trim() || !discard()) return;
+    const id = name.trim();
+    if (!/^[a-z0-9][a-z0-9_-]{0,39}$/.test(id)) { error = "An agent name has lowercase letters, digits, - and _ only."; return; }
+    const path = `${id}/AGENT.md`;
+    change(async () => { await fs.write(root, path, fs.agentTemplate(id)); await open(path); });
+  }
   function renameEntry(entry) {
     const from = fs.join(dir, entry.name);
     const to = prompt("New path", from);
@@ -143,6 +151,7 @@
       </nav>
       <div class="actions">
         {#if root === "skills" && !dir}<button class="btn" onclick={newSkill}>+ Skill</button>{/if}
+        {#if root === "agents" && !dir}<button class="btn" onclick={newAgent}>+ Agent</button>{/if}
         <button class="btn" onclick={newFile}>+ File</button>
         <button class="btn" onclick={newFolder}>+ Folder</button>
       </div>

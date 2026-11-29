@@ -2,6 +2,7 @@
   import { chat, loadSessions, setThinking } from "../lib/chat.svelte.js";
   import { go } from "../lib/route.svelte.js";
   import { logout } from "../lib/auth.svelte.js";
+  import AgentMenu from "./AgentMenu.svelte";
   import ToolsMenu from "./ToolsMenu.svelte";
   import SkillsMenu from "./SkillsMenu.svelte";
   import { update, loadVersion, install } from "../lib/update.svelte.js";
@@ -74,6 +75,7 @@
       <span>{context.text}</span>
     </div>
   {/if}
+  <AgentMenu />
   <ToolsMenu />
   <SkillsMenu />
   <button class="btn settings" title="Files: skills and working directory" onclick={() => go("/files")}>🗂</button>

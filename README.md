@@ -40,13 +40,43 @@ If the working directory has an [`AGENTS.md`](https://agents.md), it is added to
 
 The agent can run commands, so the API needs a login: one user, one password, chosen on first visit (only an Argon2id hash is stored, in `auth.json`; delete the file to set a new one). Whoever reaches the page first sets it, so do that before exposing the port. A restart logs you out.
 
-- **Chat:** streams markdown, shows each tool call as a card with all arguments and output, asks for approval where the terminal would ask `y/N`. Subagents get their own tab. ☰ lists saved sessions (`sessions/<id>.json`). The header shows how full the context is (`AGENT_CONTEXT_WINDOW` gives the size for models the catalog does not know; for Ollama the context length the daemon really uses).
-- **Settings (⚙):** every option of `.env.example`, saved to `config.json` and applied to the next message; secrets are never sent back to the page. Tools and Skills menus switch tools and skills off for the current chat.
-- **Files (🗂):** edit `skills/` and the working directory `work/` (nothing else is reachable).
-- **Webhooks (⚡):** an outside service starts the agent with `POST /hooks/<name>`; writes wait for your approval on the Approvals page. Built-in workflows (`builtin_workflows/`, e.g. for Paperless) are listed there. See [docs/webhooks.md](docs/webhooks.md).
-- **Updates:** the header shows the version. When a newer release exists, an Update button downloads it for this system, checks its SHA-256 sum, replaces the program and restarts it with the same arguments, environment and working directory (you log in again; sessions stay). Refused while webhook runs are queued, in a container (pull the new image), on other systems and for builds from source (`0.1.0`). The sum comes from the same release as the file: it guards against a broken download, not a hijacked release.
+- **Chat:** streams markdown, shows each tool call as a card with all arguments and output, asks for approval where the terminal would ask `y/N`. Subagents get their own tab. ☰ lists saved sessions (`sessions/<id>.json`). The header's Agent menu starts a chat with another [agent](#agents). The header shows how full the context is (`AGENT_CONTEXT_WINDOW` gives the size for models the catalog does not know; for Ollama the context length the daemon really uses).
+- **Settings (⚙):** every option of `.env.example`, saved to `config.json` and applied to the next message; secrets are never sent back to the page. Named [connections](#connections) are managed here too. Tools and Skills menus switch tools and skills off for the current chat.
+- **Files (🗂):** edit `skills/`, the agent profiles in `agents/` and the working directory `work/` (nothing else is reachable).
+- **Webhooks (⚡):** an outside service starts the agent with `POST /hooks/<name>`; runs work in parallel to the chat (at most `AGENT_MAX_PARALLEL`, default 4, conversations at a time); writes wait for your approval on the Approvals page. Built-in workflows (`builtin_workflows/`, e.g. for Paperless) are listed there. See [docs/webhooks.md](docs/webhooks.md).
+- **Updates:** the header shows the version. When a newer release exists, an Update button downloads it for this system, checks its SHA-256 sum, replaces the program and restarts it with the same arguments, environment and working directory (you log in again; sessions stay). Refused while webhook runs are queued or working, in a container (pull the new image), on other systems and for builds from source (`0.1.0`). The sum comes from the same release as the file: it guards against a broken download, not a hijacked release.
 
 The page is a [Svelte](https://svelte.dev) app in [`web/`](web/), built by Vite into `web/dist` and embedded in the binary. `cargo build` needs `npm install && npm run build` in `web/` first, or it serves a placeholder (`agent.sh` and the Dockerfile do this). `npm run dev` in `web/` gives hot reload against a running `agent --web`.
+
+## Agents
+
+An agent is a profile in `agents/<name>/AGENT.md`: frontmatter, then its instructions (edit them on the files page). Without profiles there is one implicit agent, `default`, which is what the program always was. The system prompt is the base prompt, the project's `AGENTS.md`, the agent's instructions and the date.
+
+```yaml
+---
+name: haushalt                # lowercase letters, digits, - and _; = the directory name
+description: Shopping lists, calendar, lights   # shown in the agent menu and to other agents
+llm: openai/gpt-5.5-mini      # optional <connection>/<model>; default: the configured model
+tools: [use_skill, ask_user]  # optional; default: the tools AGENT_TOOLS enables
+skills: [paperless]           # optional allowlist; default: the configured ones
+hosts: [paperless.local]      # optional: the only hosts its execute_javascript scripts may reach
+writes: approve               # optional: deny | approve | allow, for scripts that change data
+stt: openai/gpt-4o-mini-transcribe   # voice settings, kept for a later voice mode
+tts: openai/gpt-4o-mini-tts
+voice: alloy
+language: de
+---
+You are the household assistant. …
+```
+
+- **Chats:** the web UI's Agent menu starts a chat with an agent; the session file stores it (older sessions use `default`). The Tools and Skills menus can still change a single chat. The terminal UI and the ACP server use `default`, or `--agent <name>`. A profile that is invalid is skipped with a warning (on start, and in the agent menu); the rest keeps working.
+- **Subagents:** the `agent` tool takes an optional `agent`; the system prompt lists the agents with their descriptions. The subagent gets that agent's model and instructions, but only tools and skills its caller has too.
+- **Webhooks:** a hook can name an agent; the hook's tools, skills and hosts can only narrow the agent's (see [docs/webhooks.md](docs/webhooks.md)).
+- `hosts` and `writes` make scripts of that agent run only against those hosts: a call to another host is refused, a call with `writes: true` is asked of you (`approve`, the default), runs (`allow`) or is refused (`deny`).
+
+## Connections
+
+A connection is access to a provider: a kind (`openai`, also for OpenAI-compatible servers with a base URL; `anthropic`; `ollama`), an optional base URL and an API key. They are stored in `connections.json` next to `config.json` (mode 0600, git-ignored) and managed on the settings page; keys are never sent back to the page. The `LLM_BACKEND`, `LLM_MODEL`, `*_BASE_URL` and `*_API_KEY` settings stay the implicit connection `default`, so existing setups need nothing. A model is referred to as `<connection>/<model>` (`openai/gpt-5.5-mini`; `default` is the configured backend and model), e.g. in an agent's `llm`.
 
 ## Skills
 

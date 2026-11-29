@@ -1,6 +1,6 @@
 # Agents, connections and voice (`/talk`): plan
 
-Status: planned. Phases are implemented in order; each ends green (`cargo test`, `npm run build` in `web/`).
+Status: phase 1 is implemented (see "Phase 1: as built"), the others are planned. Phases are implemented in order; each ends green (`cargo test`, `npm run build` in `web/`).
 
 Goal: several agents with their own instructions, tools, skills and models; one of them can be spoken to from a Raspberry Pi with a screen (Chromium kiosk) as an Alexa replacement. minagent runs on a server, not on the Pi. Wake word runs locally in the browser; STT, LLM and TTS run at a provider (OpenAI first), behind interfaces so that others can be added.
 
@@ -58,6 +58,19 @@ You are the household assistant. …
 ### Parallel sessions
 
 Today one worker (`frontend/web.rs` `worker`) runs chat prompts and webhook runs one after another. Replace it with a session manager: one task per active conversation, a limit (`AGENT_MAX_PARALLEL`, default 4), the web chat and each talk device as their own conversations, hook runs in their own queue. Approvals and questions are already addressed by id; keep it that way.
+
+### Phase 1: as built
+
+Where the implementation chose a simpler or different way than the text above:
+
+- **Code:** `connections.rs` (connections, `ModelRef`), `agents.rs` (profiles, prompt composition), `factory.rs` (`Factory::setup(agent)` makes the model, system prompt, tools and script settings of an agent from the current configuration; phase 2's talk sessions should get theirs from it), `frontend/manager.rs` (slots and the webhook queue). `Config::model()` is replaced by `Config::model_for(&ModelRef)` (and `model_for_unchecked`, for the web UI without a key).
+- **Frontmatter:** `tools`, `skills` and `hosts` are read as `[a, b]`, as a block list or comma separated (Claude Code's form); the scalar reader of the skills is reused. Unknown fields are ignored. A profile named `default` replaces the implicit agent.
+- **Tools:** an agent's `tools` are intersected with `AGENT_TOOLS` (the configuration can only restrict). They are the *default* of the agent's chats: the Tools and Skills menus of a chat can still switch others on, as they can against `AGENT_TOOLS` today. Hooks and subagents of another agent are bound: a hook gets what hook and agent both allow, a named subagent only what its caller has too.
+- **Hosts and writes:** a profile with `hosts` or `writes` gives the agent its own script settings (hosts default to `AGENT_JS_ALLOWED_HOSTS`). Scripts may only reach those hosts; `writes: approve` (default) asks the user per call like the configured setting does, `allow` skips the question, `deny` refuses. A call to a host that is not listed is first asked about and then refused with the list of allowed hosts. For a hook the stricter of the hook's and the agent's mode applies.
+- **Model:** `AGENT_CONTEXT_WINDOW` and the thinking levels belong to the configured model only; an agent with another `llm` uses the catalog's window and shows no thinking slider.
+- **Parallelism:** the web page still shows one chat at a time (a second chat working in the background would need a page with several live sessions; phase 3 does not need it, each device being a conversation of its own). The chat, and later each talk device, take a slot with `Manager::slot`; webhook runs wait in their queue for a free slot, run as tasks of their own and never take the last of the `AGENT_MAX_PARALLEL` slots when there are several, so the chat is never starved. The number is applied at start. `agent --web` refuses to update while runs are queued or working.
+- **Sessions:** the JSON has `agent` (the name; absent in older files means `default`). A session whose agent was deleted continues with `default` and says so. A new chat picks the agent through `POST /api/session {"agent"}`; the header menu uses it.
+- **API added:** `GET /api/agents`, `GET /api/connections`, `POST /api/connections/save` and `/delete`; hooks have `agent`; the files API has the root `agents`; `GET /api/sessions` lists `running` as a list of session ids. The TUI and ACP take `--agent <name>`.
 
 ## Phase 2: voice providers and `/api/talk`
 
