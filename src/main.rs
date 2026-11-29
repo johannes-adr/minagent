@@ -1,4 +1,5 @@
 mod config;
+mod connections;
 mod frontend;
 mod harness;
 mod hooks;

@@ -239,7 +239,8 @@ pub struct Fields {
     pub timeout_minutes: u64,
 }
 
-fn valid_name(name: &str) -> bool {
+/// Names of hooks, connections and agents: lowercase letters, digits, `-` and `_`.
+pub(crate) fn valid_name(name: &str) -> bool {
     let mut chars = name.chars();
     chars.next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
         && name.len() <= 40

@@ -79,6 +79,27 @@ impl SkillFilter {
             Self::Only(names) => names.contains(name),
         }
     }
+
+    /// What both filters allow: a skill that either one does not allow is out.
+    pub fn both(&self, other: &SkillFilter) -> SkillFilter {
+        match (self, other) {
+            (Self::All, filter) | (filter, Self::All) => filter.clone(),
+            (Self::Only(a), Self::Only(b)) => Self::only(a.intersection(b).cloned()),
+            (Self::Only(only), Self::Disabled(off)) | (Self::Disabled(off), Self::Only(only)) => {
+                Self::only(only.difference(off).cloned())
+            }
+            (Self::Disabled(a), Self::Disabled(b)) => Self::disabled(a.union(b).cloned()),
+        }
+    }
+
+    /// The skills among `all` that this filter does not allow (those switched off). A filter
+    /// that names skills to switch off keeps naming them, whether they exist or not.
+    pub fn switched_off(&self, all: &[String]) -> Vec<String> {
+        match self {
+            Self::Disabled(names) => names.iter().cloned().collect(),
+            _ => all.iter().filter(|name| !self.allows(name)).cloned().collect(),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -190,7 +211,7 @@ pub fn discover(root: &Path) -> Skills {
 }
 
 /// Splits a `SKILL.md` into its frontmatter and the body after the closing `---` line.
-fn split_frontmatter(text: &str) -> Result<(&str, &str), &'static str> {
+pub(crate) fn split_frontmatter(text: &str) -> Result<(&str, &str), &'static str> {
     let rest = text
         .strip_prefix("---")
         .and_then(|r| r.strip_prefix("\r\n").or_else(|| r.strip_prefix('\n')))
@@ -245,7 +266,8 @@ fn parse(text: &str, dir_name: &str) -> Result<(String, String), String> {
     Ok((name, description))
 }
 
-fn unquote(v: &str) -> String {
+/// `v` without one pair of surrounding quotes.
+pub(crate) fn unquote(v: &str) -> String {
     for q in ['"', '\''] {
         if let Some(inner) = v.strip_prefix(q).and_then(|v| v.strip_suffix(q)) {
             return inner.to_string();
@@ -283,6 +305,21 @@ mod tests {
         assert!(SkillFilter::All.allows("a"));
         assert!(!off(&["a"]).allows("a") && off(&["a"]).allows("b"));
         assert!(on(&["a"]).allows("a") && !on(&["a"]).allows("b") && !on(&[]).allows("a"));
+    }
+
+    #[test]
+    fn filters_combine_to_what_both_allow() {
+        let off = |names: &[&str]| SkillFilter::disabled(names.iter().map(|n| n.to_string()));
+        let on = |names: &[&str]| SkillFilter::only(names.iter().map(|n| n.to_string()));
+        assert_eq!(SkillFilter::All.both(&on(&["a"])), on(&["a"]));
+        assert_eq!(on(&["a", "b"]).both(&on(&["b", "c"])), on(&["b"]));
+        assert_eq!(on(&["a", "b"]).both(&off(&["a"])), on(&["b"]));
+        assert_eq!(off(&["a"]).both(&on(&["a", "b"])), on(&["b"]));
+        assert_eq!(off(&["a"]).both(&off(&["b"])), off(&["a", "b"]));
+        let all = ["a".to_owned(), "b".to_owned()];
+        assert_eq!(on(&["a"]).switched_off(&all), ["b"]);
+        assert_eq!(off(&["x"]).switched_off(&all), ["x"]);
+        assert!(SkillFilter::All.switched_off(&all).is_empty());
     }
 
     #[test]
