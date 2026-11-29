@@ -102,7 +102,8 @@ impl Resampler {
     }
 }
 
-/// `samples` at `to` instead of `from`.
+/// `samples` at `to` instead of `from` (a whole recording at once).
+#[cfg(test)]
 pub fn resample(samples: &[i16], from: u32, to: u32) -> Vec<i16> {
     if from == to {
         return samples.to_vec();

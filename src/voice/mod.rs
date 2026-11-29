@@ -13,7 +13,10 @@
 
 pub mod audio;
 mod buffered;
+#[cfg(test)]
+pub mod mock;
 pub mod openai;
+pub mod speaker;
 pub mod text;
 
 use crate::agents::DEFAULT;
@@ -49,6 +52,7 @@ pub struct TtsOptions {
 #[derive(Clone, Debug, PartialEq)]
 pub enum SttEvent {
     /// The text so far, for providers that stream it.
+    #[allow(dead_code)] // none of the implemented providers streams text yet
     Partial(String),
     /// The transcript of the whole utterance (maybe empty: nothing was said).
     Final(String),
