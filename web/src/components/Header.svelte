@@ -83,6 +83,7 @@
     Approvals{#if chat.approvals.length}<span class="badge">{chat.approvals.length}</span>{/if}
   </button>
   <button class="btn settings" title="Webhooks" onclick={() => go("/hooks")}>⚡</button>
+  <button class="btn settings" title="Voice devices" onclick={() => go("/devices")}>🎙</button>
   <button class="btn settings" title="Settings" onclick={() => go("/settings")}>⚙</button>
   <button class="btn settings" title="Log out" onclick={logout}>⎋</button>
   <div class="state" class:busy={chat.busy} class:offline={chat.offline}>
