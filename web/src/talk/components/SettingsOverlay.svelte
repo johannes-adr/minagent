@@ -53,5 +53,6 @@
   meter { width: 100%; height: 14px; }
   .muted { color: var(--muted); font-size: 16px; margin: 0; }
   .unpair { display: flex; gap: 16px; }
+  @media (max-height: 700px) { .panel { gap: 12px; padding: 18px; } h2 { font-size: 24px; } }
   .unpair button { flex: 1; }
 </style>

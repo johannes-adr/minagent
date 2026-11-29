@@ -47,7 +47,7 @@ The agent can run commands, so the API needs a login: one user, one password, ch
 - **Webhooks (⚡):** an outside service starts the agent with `POST /hooks/<name>`; runs work in parallel to the chat (at most `AGENT_MAX_PARALLEL`, default 4, conversations at a time); writes wait for your approval on the Approvals page. Built-in workflows (`builtin_workflows/`, e.g. for Paperless) are listed there. See [docs/webhooks.md](docs/webhooks.md).
 - **Updates:** the header shows the version. When a newer release exists, an Update button downloads it for this system, checks its SHA-256 sum, replaces the program and restarts it with the same arguments, environment and working directory (you log in again; sessions stay). Refused while webhook runs are queued or working, in a container (pull the new image), on other systems and for builds from source (`0.1.0`). The sum comes from the same release as the file: it guards against a broken download, not a hijacked release.
 
-The page is a [Svelte](https://svelte.dev) app in [`web/`](web/), built by Vite into `web/dist` and embedded in the binary. `cargo build` needs `npm install && npm run build` in `web/` first, or it serves a placeholder (`agent.sh` and the Dockerfile do this). `npm run dev` in `web/` gives hot reload against a running `agent --web`.
+The page is a [Svelte](https://svelte.dev) app in [`web/`](web/), built by Vite into `web/dist` and embedded in the binary. `cargo build` needs `npm install && npm run build` in `web/` first, or it serves a placeholder (`agent.sh` and the Dockerfile do this). The build also bundles the wake word and VAD models and the onnxruntime WebAssembly for the [`/talk` page](docs/talk.md), about 23 MB. `npm run dev` in `web/` gives hot reload against a running `agent --web`.
 
 ## Agents
 
@@ -86,7 +86,7 @@ A device (a Raspberry Pi with a microphone, speaker and screen, say) talks to on
 - The voice comes from the agent's profile: `stt`, `tts` (`<connection>/<model>`), `voice` and `language`; without them the connection `default` must be an `openai` one (OpenAI or a compatible server such as Speaches or LocalAI: give the connection its base URL, e.g. `http://host:8000/v1`) and the models are `gpt-4o-mini-transcribe`, `gpt-4o-mini-tts` and the voice `alloy`.
 - A device has a conversation of its own, in parallel to the chat and the webhook runs; it continues for `AGENT_TALK_IDLE_MINUTES` (default 5) after the last answer and is saved as a session titled `talk: <device>`.
 - Speaking while the agent answers stops it. Approvals appear as events for a touch dialog, never decided by voice.
-- The page that uses all this on a device comes later (`/talk`); until then any WebSocket client works.
+- The page for a device is `/talk`, a full-screen kiosk page for a Raspberry Pi with a touchscreen: wake word and voice activity detection run in the browser, no login (it asks for the device token once). Setup, Chromium kiosk flags, HTTPS and hardware: [docs/talk.md](docs/talk.md). Any other WebSocket client works too.
 
 ## Skills
 
