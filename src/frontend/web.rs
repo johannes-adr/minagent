@@ -684,10 +684,13 @@ async fn auth_logout(State(web): State<Arc<Web>>, headers: HeaderMap, uri: Uri) 
 }
 
 /// Serves the built UI. Paths without a file extension fall back to `index.html`, so the
-/// UI can have routes of its own.
-async fn static_file(uri: Uri) -> Response {
+/// UI can have routes of its own; `/talk` is the kiosk page of the voice devices, a page of
+/// its own (`talk.html`). Like the rest of the UI it needs no login: the page asks for a
+/// device token, and everything it can do goes through `/api/talk`.
+async fn static_file(uri: Uri, headers: HeaderMap) -> Response {
     let path = match uri.path().trim_start_matches('/') {
         "" => "index.html",
+        "talk" | "talk/" => "talk.html",
         path => path,
     };
     let file = Assets::get(path).or_else(|| {
@@ -697,16 +700,26 @@ async fn static_file(uri: Uri) -> Response {
     let Some(file) = file else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    // Built assets have the hash of their content in the name; the page itself must be refetched.
+    // Built assets have the hash of their content in the name; the page itself and the
+    // models (large, rarely changed) are revalidated, which costs nothing when unchanged.
     let cache = if path.starts_with("assets/") {
         "public, max-age=31536000, immutable"
     } else {
         "no-cache"
     };
+    let etag = format!("\"{}\"", file.metadata.sha256_hash().iter().map(|b| format!("{b:02x}")).collect::<String>());
+    let same = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|given| given.split(',').any(|tag| tag.trim() == etag));
+    if same {
+        return (StatusCode::NOT_MODIFIED, [(header::ETAG, etag), (header::CACHE_CONTROL, cache.to_owned())]).into_response();
+    }
     (
         [
             (header::CONTENT_TYPE, file.metadata.mimetype().to_owned()),
             (header::CACHE_CONTROL, cache.to_owned()),
+            (header::ETAG, etag),
         ],
         file.data.into_owned(),
     )
@@ -1735,6 +1748,16 @@ mod tests {
              Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        response
+    }
+
+    /// A GET with extra header lines (each ending in `\r\n`).
+    async fn request_with(addr: SocketAddr, head: &str, headers: &str) -> String {
+        let request = format!("{head} HTTP/1.1\r\nHost: x\r\n{headers}Connection: close\r\n\r\n");
         let mut stream = TcpStream::connect(addr).await.unwrap();
         stream.write_all(request.as_bytes()).await.unwrap();
         let mut response = String::new();
@@ -2975,6 +2998,32 @@ mod tests {
             assert!(again.starts_with("HTTP/1.1 404"), "{again}");
         }
         assert_eq!(body_of(&request(addr, &format!("GET {devices}"), page, "").await)["devices"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_talk_page_needs_no_login_but_the_admin_api_does() {
+        let (_web, addr) = start(vec![]).await;
+        // The kiosk page and its files are served to anyone (it asks for a device token itself).
+        let page = request(addr, "GET /talk", None, "").await;
+        assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+        assert!(page.to_lowercase().contains("content-type: text/html"), "{page}");
+        let talk = Assets::get("talk.html").expect("the build has a talk page");
+        assert!(page.ends_with(std::str::from_utf8(&talk.data).unwrap()), "/talk is talk.html: {page}");
+        let slash = request(addr, "GET /talk/", None, "").await;
+        assert!(slash.starts_with("HTTP/1.1 200") && slash.ends_with(std::str::from_utf8(&talk.data).unwrap()), "{slash}");
+        // The admin page is a different one.
+        let admin = request(addr, "GET /", None, "").await;
+        let index = Assets::get("index.html").unwrap();
+        assert!(admin.ends_with(std::str::from_utf8(&index.data).unwrap()));
+        // Unchanged files are not sent again.
+        let etag = page.lines().find_map(|l| l.strip_prefix("etag: ").or_else(|| l.strip_prefix("ETag: "))).expect("an etag").to_owned();
+        let again = request_with(addr, "GET /talk", &format!("If-None-Match: {etag}\r\n")).await;
+        assert!(again.starts_with("HTTP/1.1 304"), "{again}");
+        // Everything that administers stays behind the login.
+        for head in ["GET /api/devices", "POST /api/devices/save", "GET /api/sessions", "GET /api/config", "GET /api/hooks"] {
+            let response = request(addr, head, None, "{}").await;
+            assert!(response.starts_with("HTTP/1.1 401"), "{head}: {response}");
+        }
     }
 
     #[tokio::test]
