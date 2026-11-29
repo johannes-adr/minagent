@@ -43,6 +43,7 @@ The agent can run commands, so the API needs a login: one user, one password, ch
 - **Chat:** streams markdown, shows each tool call as a card with all arguments and output, asks for approval where the terminal would ask `y/N`. Subagents get their own tab. ☰ lists saved sessions (`sessions/<id>.json`). The header's Agent menu starts a chat with another [agent](#agents). The header shows how full the context is (`AGENT_CONTEXT_WINDOW` gives the size for models the catalog does not know; for Ollama the context length the daemon really uses).
 - **Settings (⚙):** every option of `.env.example`, saved to `config.json` and applied to the next message; secrets are never sent back to the page. Named [connections](#connections) are managed here too. Tools and Skills menus switch tools and skills off for the current chat.
 - **Files (🗂):** edit `skills/`, the agent profiles in `agents/` and the working directory `work/` (nothing else is reachable).
+- **Devices (🎙):** voice devices (see [Voice devices](#voice-devices)): create one for an agent, copy its token once, renew or delete it.
 - **Webhooks (⚡):** an outside service starts the agent with `POST /hooks/<name>`; runs work in parallel to the chat (at most `AGENT_MAX_PARALLEL`, default 4, conversations at a time); writes wait for your approval on the Approvals page. Built-in workflows (`builtin_workflows/`, e.g. for Paperless) are listed there. See [docs/webhooks.md](docs/webhooks.md).
 - **Updates:** the header shows the version. When a newer release exists, an Update button downloads it for this system, checks its SHA-256 sum, replaces the program and restarts it with the same arguments, environment and working directory (you log in again; sessions stay). Refused while webhook runs are queued or working, in a container (pull the new image), on other systems and for builds from source (`0.1.0`). The sum comes from the same release as the file: it guards against a broken download, not a hijacked release.
 
@@ -61,7 +62,7 @@ tools: [use_skill, ask_user]  # optional; default: the tools AGENT_TOOLS enables
 skills: [paperless]           # optional allowlist; default: the configured ones
 hosts: [paperless.local]      # optional: the only hosts its execute_javascript scripts may reach
 writes: approve               # optional: deny | approve | allow, for scripts that change data
-stt: openai/gpt-4o-mini-transcribe   # voice settings, kept for a later voice mode
+stt: openai/gpt-4o-mini-transcribe   # voice settings for devices (see Voice devices)
 tts: openai/gpt-4o-mini-tts
 voice: alloy
 language: de
@@ -77,6 +78,15 @@ You are the household assistant. …
 ## Connections
 
 A connection is access to a provider: a kind (`openai`, also for OpenAI-compatible servers with a base URL; `anthropic`; `ollama`), an optional base URL and an API key. They are stored in `connections.json` next to `config.json` (mode 0600, git-ignored) and managed on the settings page; keys are never sent back to the page. The `LLM_BACKEND`, `LLM_MODEL`, `*_BASE_URL` and `*_API_KEY` settings stay the implicit connection `default`, so existing setups need nothing. A model is referred to as `<connection>/<model>` (`openai/gpt-5.5-mini`; `default` is the configured backend and model), e.g. in an agent's `llm`.
+
+## Voice devices
+
+A device (a Raspberry Pi with a microphone, speaker and screen, say) talks to one agent through the WebSocket `GET /api/talk`. Create it on the Devices page: the token is shown once and opens `/api/talk` only, never the rest of the API. The device sends it in its first message (`{"type":"hello","token":"...","sample_rate":16000}`), then PCM16 mono audio per utterance (`start`, binary frames, `end`) and gets the transcript, the answer as text and as spoken PCM, tool cards, questions and approvals; the protocol is in [docs/voice-plan.md](docs/voice-plan.md). Speech to text, the agent and text to speech run one after the other: the answer is spoken sentence by sentence while it is still being written.
+
+- The voice comes from the agent's profile: `stt`, `tts` (`<connection>/<model>`), `voice` and `language`; without them the connection `default` must be an `openai` one (OpenAI or a compatible server such as Speaches or LocalAI: give the connection its base URL, e.g. `http://host:8000/v1`) and the models are `gpt-4o-mini-transcribe`, `gpt-4o-mini-tts` and the voice `alloy`.
+- A device has a conversation of its own, in parallel to the chat and the webhook runs; it continues for `AGENT_TALK_IDLE_MINUTES` (default 5) after the last answer and is saved as a session titled `talk: <device>`.
+- Speaking while the agent answers stops it. Approvals appear as events for a touch dialog, never decided by voice.
+- The page that uses all this on a device comes later (`/talk`); until then any WebSocket client works.
 
 ## Skills
 
