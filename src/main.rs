@@ -1,6 +1,7 @@
 mod agents;
 mod config;
 mod connections;
+mod devices;
 mod factory;
 mod frontend;
 mod harness;
@@ -9,6 +10,7 @@ mod sessions;
 mod thinking;
 mod tools;
 mod update;
+mod voice;
 
 use factory::Factory;
 use frontend::{acp, tui, web};

@@ -102,6 +102,12 @@ pub const VARS: &[Var] = &[
         doc: "Web UI: how many conversations (the chat and webhook runs) may work at the same time; empty means 4. More are queued; the chat always keeps a slot free for itself. Applied when the program starts",
     },
     Var {
+        name: "AGENT_TALK_IDLE_MINUTES",
+        kind: "number",
+        example: "",
+        doc: "Voice devices (/api/talk): how many minutes a spoken conversation continues after the last answer; then the next utterance starts a new session. Empty means 5",
+    },
+    Var {
         name: "AGENT_TOOLS",
         kind: "tools",
         example: "",
@@ -167,6 +173,9 @@ impl Backend {
 
 /// Conversations that may work at the same time unless `AGENT_MAX_PARALLEL` says otherwise.
 pub const DEFAULT_MAX_PARALLEL: usize = 4;
+
+/// Minutes a spoken conversation continues unless `AGENT_TALK_IDLE_MINUTES` says otherwise.
+pub const DEFAULT_TALK_IDLE_MINUTES: u64 = 5;
 
 #[derive(Clone)]
 pub struct Config {
@@ -435,6 +444,17 @@ impl Config {
         match value.trim().parse::<usize>() {
             Ok(n) if n > 0 => Ok(n),
             _ => Err(format!("AGENT_MAX_PARALLEL must be a number of conversations, e.g. 4, not {value:?}")),
+        }
+    }
+
+    /// How long a spoken conversation continues after its last answer (`AGENT_TALK_IDLE_MINUTES`).
+    pub fn talk_idle(&self) -> Result<std::time::Duration, String> {
+        let Some(value) = self.get("AGENT_TALK_IDLE_MINUTES") else {
+            return Ok(std::time::Duration::from_secs(DEFAULT_TALK_IDLE_MINUTES * 60));
+        };
+        match value.trim().parse::<u64>() {
+            Ok(minutes) if minutes > 0 => Ok(std::time::Duration::from_secs(minutes * 60)),
+            _ => Err(format!("AGENT_TALK_IDLE_MINUTES must be a number of minutes, e.g. 5, not {value:?}")),
         }
     }
 
@@ -816,6 +836,9 @@ mod tests {
 
     #[test]
     fn max_parallel_defaults_to_four() {
+        assert_eq!(config(&[]).talk_idle(), Ok(std::time::Duration::from_secs(300)));
+        assert_eq!(config(&[("AGENT_TALK_IDLE_MINUTES", "2")]).talk_idle(), Ok(std::time::Duration::from_secs(120)));
+        assert!(config(&[("AGENT_TALK_IDLE_MINUTES", "0")]).talk_idle().is_err());
         assert_eq!(config(&[]).max_parallel(), Ok(DEFAULT_MAX_PARALLEL));
         assert_eq!(config(&[("AGENT_MAX_PARALLEL", " 2 ")]).max_parallel(), Ok(2));
         for bad in ["0", "many", "-1"] {

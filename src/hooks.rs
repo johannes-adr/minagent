@@ -136,18 +136,24 @@ pub struct Hook {
     pub timeout_minutes: u64,
 }
 
-fn hash(token: &str) -> String {
+/// SHA-256 of a token, hex: tokens (of hooks and devices) are stored as this.
+pub fn hash(token: &str) -> String {
     Sha256::digest(token.as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
 }
 
+/// Whether `token` has the hash `stored`, compared in constant time.
+pub fn token_matches(stored: &str, token: &str) -> bool {
+    let a = hash(token);
+    a.len() == stored.len() && a.bytes().zip(stored.bytes()).fold(0, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
 impl Hook {
     /// Whether `token` is this hook's, compared in constant time.
     pub fn check_token(&self, token: &str) -> bool {
-        let (a, b) = (hash(token), &self.token_hash);
-        a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |acc, (x, y)| acc | (x ^ y)) == 0
+        token_matches(&self.token_hash, token)
     }
 
     /// What the page may see: everything but the token's hash.

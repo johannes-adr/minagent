@@ -8,7 +8,7 @@ rig-agent = "0.46.0"
 rig-core = { version = "0.46.0", features = ["reqwest"] }
 tokio = { version = "1.54.1", features = ["full"] }
 # The web frontend (`--web`).
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
 # The built web UI (web/dist), embedded into the binary.
 rust-embed = { version = "8", features = ["mime-guess"] }
 dotenvy = "0.15"
