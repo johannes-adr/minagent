@@ -1,9 +1,10 @@
-//! The web UI's file browser: a small file system API on two areas, the skills (`skills/`)
-//! and the agent's working directory (`work/`). Nothing outside them is reachable: paths
+//! The web UI's file browser: a small file system API on three areas, the skills (`skills/`),
+//! the agent profiles (`agents/`) and the agent's working directory (`work/`). Nothing outside them is reachable: paths
 //! are relative, may not contain `..` and may not go through symlinks.
 //!
 //! The files of built-in skills are rewritten on every start, so they are read-only here.
 
+use crate::agents;
 use crate::tools::{self, skills};
 use rig_core::serde_json::{Value, json};
 use std::fs;
@@ -66,13 +67,17 @@ pub struct Area {
 }
 
 impl Area {
-    /// `skills` or `work`, relative to the harness's directory.
+    /// `skills`, `agents` or `work`, relative to the harness's directory.
     pub fn named(name: &str) -> Option<Self> {
         let cwd = std::env::current_dir().unwrap_or_default();
         match name {
             "skills" => Some(Self {
                 dir: cwd.join(skills::DIR),
                 protected: skills::builtin_paths().map(str::to_owned).collect(),
+            }),
+            "agents" => Some(Self {
+                dir: cwd.join(agents::DIR),
+                protected: Vec::new(),
             }),
             "work" => Some(Self {
                 dir: cwd.join(tools::WORKDIR),

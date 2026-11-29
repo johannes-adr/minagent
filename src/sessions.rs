@@ -3,6 +3,7 @@
 //! A file holds what is needed to continue the conversation (`history`, the messages the
 //! model sees) and what the web page shows (`log`, its events, and the last `context`).
 
+use crate::agents;
 use rig_core::message::Message;
 use rig_core::serde_json::{self, Value, json};
 use std::fs;
@@ -14,12 +15,31 @@ pub const DIR: &str = "sessions";
 const TITLE_CHARS: usize = 60;
 
 /// What a conversation uses instead of the configured defaults; `None` means the default.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Choices {
+    /// The agent it talks to (older sessions have none stored and get the default).
+    pub agent: String,
     /// The tools it has.
     pub tools: Option<Vec<String>>,
     /// The skills it may not use (skills added later are allowed).
     pub skills_disabled: Option<Vec<String>>,
+}
+
+impl Default for Choices {
+    fn default() -> Self {
+        Self {
+            agent: agents::DEFAULT.to_owned(),
+            tools: None,
+            skills_disabled: None,
+        }
+    }
+}
+
+impl Choices {
+    /// The defaults for a conversation with `agent`.
+    pub fn for_agent(agent: &str) -> Self {
+        Self { agent: agent.to_owned(), ..Self::default() }
+    }
 }
 
 /// A stored conversation.
@@ -123,6 +143,7 @@ impl Store {
             "history": history,
             "log": log,
             "context": context,
+            "agent": choices.agent,
             "tools": choices.tools,
             "skills_disabled": choices.skills_disabled,
             "pending": pending,
@@ -152,6 +173,7 @@ impl Store {
         };
         let context = Some(file["context"].take()).filter(|c| !c.is_null());
         let choices = Choices {
+            agent: file["agent"].as_str().unwrap_or(agents::DEFAULT).to_owned(),
             tools: serde_json::from_value(file["tools"].take()).ok(),
             skills_disabled: serde_json::from_value(file["skills_disabled"].take()).ok(),
         };
@@ -198,7 +220,7 @@ impl Store {
             .collect()
     }
 
-    /// `{id, title, updated, waiting}` of every stored session, newest first. `waiting`:
+    /// `{id, title, updated, waiting, agent}` of every stored session, newest first. `waiting`:
     /// a webhook run paused for the user's approval.
     pub fn list(&self) -> Vec<Value> {
         let mut sessions: Vec<Value> = self
@@ -210,6 +232,7 @@ impl Store {
                     "title": file["title"],
                     "updated": file["updated"],
                     "waiting": !file["pending"].is_null(),
+                    "agent": file["agent"].as_str().unwrap_or(agents::DEFAULT),
                 })
             })
             .collect();
@@ -260,6 +283,7 @@ mod tests {
                 &log,
                 Some(&json!({"tokens": 3})),
                 &Choices {
+                    agent: "haushalt".to_owned(),
                     tools: Some(vec!["execute".to_owned()]),
                     skills_disabled: Some(vec!["paperless".to_owned()]),
                 },
@@ -281,12 +305,33 @@ mod tests {
         assert_eq!(saved.context, Some(json!({"tokens": 3})));
         assert_eq!(saved.choices.tools, Some(vec!["execute".to_owned()]));
         assert_eq!(saved.choices.skills_disabled, Some(vec!["paperless".to_owned()]));
+        assert_eq!(saved.choices.agent, "haushalt");
+        assert_eq!(list[0]["agent"], "haushalt");
         assert_eq!(saved.pending, None);
         assert_eq!(list[0]["waiting"], false);
         assert!(store.waiting().is_empty());
 
         store.delete(&id).unwrap();
         assert!(store.list().is_empty());
+        let _ = fs::remove_dir_all(store.dir());
+    }
+
+    /// Sessions saved before there were agents have none and talk to the default one.
+    #[test]
+    fn a_session_without_an_agent_gets_the_default() {
+        let store = temp("agent");
+        store.save("new", &[], &[], None, &Choices::for_agent("haushalt"), None).unwrap();
+        assert_eq!(store.load("new").unwrap().choices.agent, "haushalt");
+        let mut old: Value = serde_json::from_slice(&fs::read(store.path("new")).unwrap()).unwrap();
+        old.as_object_mut().unwrap().remove("agent");
+        fs::write(store.path("old"), old.to_string()).unwrap();
+        assert_eq!(store.load("old").unwrap().choices.agent, "default");
+        assert_eq!(store.list().iter().find(|s| s["id"] == "old").unwrap()["agent"], "default");
+        // The default is what a fresh conversation has, and it is stored by name.
+        assert_eq!(Choices::default().agent, "default");
+        store.save("plain", &[], &[], None, &Choices::default(), None).unwrap();
+        let file: Value = serde_json::from_slice(&fs::read(store.path("plain")).unwrap()).unwrap();
+        assert_eq!(file["agent"], "default");
         let _ = fs::remove_dir_all(store.dir());
     }
 

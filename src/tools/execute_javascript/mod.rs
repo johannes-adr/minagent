@@ -39,6 +39,10 @@ pub struct Settings {
     /// Whether calls with `writes: true` to allowed hosts run without asking
     /// (`AGENT_JS_ALLOW_WRITES`). Otherwise such a call needs the user's approval.
     pub allow_writes: bool,
+    /// For an agent's chat (its own settings, with the user at the keyboard): a call with
+    /// `writes: true` is approved by the user instead of being refused, which is what a
+    /// webhook run does with a call it may not make.
+    pub ask_writes: bool,
     /// Secrets by name (the `<NAME>` of `AGENT_SECRET_<NAME>`).
     pub secrets: HashMap<String, Secret>,
 }
@@ -263,7 +267,7 @@ async fn execute(
     }
     // A run's own settings only let a writing call through when the run allows writes. The
     // call may still have been approved by the global configuration, which a run overrides.
-    if own_settings.is_some() && args.writes == Some(true) && !settings.allow_writes {
+    if own_settings.is_some() && args.writes == Some(true) && !settings.allow_writes && !settings.ask_writes {
         return "error\nstderr:\nthis run may not change data without the user's approval".to_owned();
     }
     run(args.code, hosts, args.writes == Some(true), timeout, settings, skills)
@@ -420,6 +424,25 @@ mod tests {
         assert!(!tool(true)(&bare, &context).ask);
         let asked = tool(false)(&bare, &context);
         assert!(asked.ask && asked.title.contains("paperless.example"), "{asked:?}");
+    }
+
+    /// A webhook run refuses a writing call it may not make; an agent's chat has the user approve it.
+    #[tokio::test]
+    async fn an_agents_chat_may_write_after_the_users_approval() {
+        let call = |settings: Settings| {
+            let args = ExecuteJavascriptParameters {
+                code: "console.log('hi')".into(),
+                hosts: None,
+                timeout_seconds: None,
+                writes: Some(true),
+            };
+            execute(args, Some(Arc::new(settings)), SkillFilter::All)
+        };
+        let own = settings_with(vec![], false);
+        assert!(call(own.clone()).await.contains("may not change data"));
+        let asking = Settings { ask_writes: true, ..own.clone() };
+        assert!(call(asking).await.starts_with("ok\nstdout:\nhi"));
+        assert!(call(Settings { allow_writes: true, ..own }).await.starts_with("ok\nstdout:\nhi"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

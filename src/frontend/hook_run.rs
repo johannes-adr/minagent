@@ -10,12 +10,15 @@
 
 use super::web::{append, context_event, event_json, tool_event};
 use super::{Event, Frontend, Question, ToolCall};
-use crate::harness::Session;
+use crate::agents::DEFAULT;
+use crate::factory::Factory;
+use crate::harness::{Session, Setup};
 use crate::hooks::{Hook, Writes};
 use crate::sessions::{Choices, Store};
 use crate::tools::skills::{self, SkillFilter};
 use futures::future::BoxFuture;
 use rig_core::serde_json::{Value, json};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -36,7 +39,7 @@ pub enum Task {
     },
 }
 
-/// One thing for the worker to do for a hook.
+/// One thing for the manager to do for a hook.
 pub struct Job {
     pub hook: Hook,
     /// The session the run is saved as; it exists (as "queued") from the moment of the request.
@@ -53,15 +56,15 @@ pub fn queued_log(hook: &Hook, prompt: &str, note: &str) -> Vec<Value> {
     ]
 }
 
-/// The run that is working right now (its session id), so that the page can show it while it runs.
-pub type Running = Mutex<Option<(String, Arc<Run>)>>;
+/// The runs that are working right now by session id, so that the page can show them while they run.
+pub type Running = Mutex<HashMap<String, Arc<Run>>>;
 
 /// Takes the run off [`Running`] when the job is over, however it ends.
-struct Watch<'a>(&'a Running);
+struct Watch<'a>(&'a Running, String);
 
 impl Drop for Watch<'_> {
     fn drop(&mut self) {
-        *self.0.lock().unwrap() = None;
+        self.0.lock().unwrap().remove(&self.1);
     }
 }
 
@@ -171,10 +174,25 @@ impl Frontend for Run {
     }
 }
 
-/// Runs `job` on a conversation forked from `main` (same model and system prompt, the
-/// hook's tools) and saves it. Returns how it ended: `done`, `failed`, `timeout` or
-/// `waiting` (paused at a call that needs the user's approval).
-pub async fn execute(main: &Session, store: &Store, job: Job, isolated: bool, running: &Running) -> &'static str {
+/// The setup of a run of `hook`: the agent it works as (the default one without `agent`)
+/// with the hook's tools, skills, hosts and write mode, narrowed by that agent's, and the
+/// hook as it applies to this run.
+fn setup_for(factory: &Arc<Factory>, hook: &Hook, isolated: bool) -> Result<(Hook, Setup, String), String> {
+    let agent = hook.agent.clone().unwrap_or_else(|| DEFAULT.to_owned());
+    let setup = factory.setup(&agent)?;
+    let hook = match factory.agents().get(&agent) {
+        Some(profile) => hook.narrowed_by(profile),
+        None => hook.clone(),
+    };
+    let tools = hook.toolset(isolated).with_agents(setup.tools.agents().cloned());
+    let preamble = format!("{}\n\n{}", setup.preamble, hook.note());
+    Ok((hook, Setup { preamble, tools, ..setup }, agent))
+}
+
+/// Runs `job` on a conversation of the hook's agent (its model and system prompt, the hook's
+/// tools) and saves it. Returns how it ended: `done`, `failed`, `timeout` or `waiting` (paused
+/// at a call that needs the user's approval).
+pub async fn execute(factory: &Arc<Factory>, store: &Store, job: Job, isolated: bool, running: &Running) -> &'static str {
     let (log, context, history) = match &job.task {
         Task::Start(prompt) => (queued_log(&job.hook, prompt, "running"), None, Vec::new()),
         Task::Resume { .. } => match store.load(&job.session_id) {
@@ -185,25 +203,28 @@ pub async fn execute(main: &Session, store: &Store, job: Job, isolated: bool, ru
             }
         },
     };
-    let run = Arc::new(Run::new(job.hook.clone(), log, context));
-    *running.lock().unwrap() = Some((job.session_id.clone(), run.clone()));
-    let _watch = Watch(running);
-    let tools = job.hook.toolset(isolated);
+    let (hook, setup, agent) = match setup_for(factory, &job.hook, isolated) {
+        Ok(made) => made,
+        Err(error) => return fail(store, &job, log, context, &error),
+    };
+    let run = Arc::new(Run::new(hook.clone(), log, context));
+    running.lock().unwrap().insert(job.session_id.clone(), run.clone());
+    let _watch = Watch(running, job.session_id.clone());
     // What the session shows when it is opened in the page: the hook's tools, and every
     // skill that exists but is not in the hook's list as switched off.
+    let tools = setup.tools.clone();
+    let all_skills: Vec<String> = skills::discover(std::path::Path::new(skills::DIR))
+        .skills
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
     let choices = Choices {
+        agent,
         tools: Some(tools.names()),
-        skills_disabled: Some(
-            skills::discover(std::path::Path::new(skills::DIR))
-                .skills
-                .into_iter()
-                .map(|s| s.name)
-                .filter(|name| !tools.skills().allows(name))
-                .collect(),
-        ),
+        skills_disabled: Some(tools.skills().switched_off(&all_skills)),
     };
     let skills = tools.skills().clone();
-    let mut session = main.fork(run.clone(), tools, &job.hook.note());
+    let mut session = Session::from_setup(setup, run.clone());
     session.set_history(history);
     let save = |session: &Session, run: &Run| {
         let log = run.log.lock().unwrap().clone();
@@ -225,7 +246,7 @@ pub async fn execute(main: &Session, store: &Store, job: Job, isolated: bool, ru
         }
     };
 
-    let limit = Duration::from_secs(job.hook.timeout_minutes * 60);
+    let limit = Duration::from_secs(hook.timeout_minutes * 60);
     let status = tokio::select! {
         result = tokio::time::timeout(limit, session.prompt(input)) => match result {
             Ok(Ok(())) => "done",
@@ -235,7 +256,7 @@ pub async fn execute(main: &Session, store: &Store, job: Job, isolated: bool, ru
             }
             Err(_) => {
                 session.commit_stopped();
-                run.push(json!({"type": "error", "text": format!("stopped after {} minutes", job.hook.timeout_minutes)}));
+                run.push(json!({"type": "error", "text": format!("stopped after {} minutes", hook.timeout_minutes)}));
                 "timeout"
             }
         },
@@ -267,6 +288,18 @@ pub async fn execute(main: &Session, store: &Store, job: Job, isolated: bool, ru
     }
     save(&session, &run);
     status
+}
+
+/// Ends a run that could not start (its agent can't be made): the session shows why.
+fn fail(store: &Store, job: &Job, mut log: Vec<Value>, context: Option<Value>, error: &str) -> &'static str {
+    log.retain(|e| !(e["type"] == "note" && matches!(e["text"].as_str(), Some("running" | "queued"))));
+    log.push(json!({"type": "error", "text": error}));
+    let history = store.load(&job.session_id).map(|saved| saved.history).unwrap_or_default();
+    let choices = Choices::for_agent(job.hook.agent.as_deref().unwrap_or(DEFAULT));
+    if let Err(e) = store.save(&job.session_id, &history, &log, context.as_ref(), &choices, None) {
+        eprintln!("hook {}: could not save session {}: {e}", job.hook.name, job.session_id);
+    }
+    "failed"
 }
 
 /// The call a run was paused at, as the page shows it.
@@ -360,6 +393,7 @@ mod tests {
             skills: vec![],
             hosts: hosts.iter().map(|h| h.to_string()).collect(),
             writes,
+            agent: None,
             callback_url: None,
             enabled: true,
             timeout_minutes: 1,

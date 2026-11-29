@@ -99,7 +99,7 @@ pub const VARS: &[Var] = &[
         name: "AGENT_MAX_PARALLEL",
         kind: "number",
         example: "",
-        doc: "Web UI: how many conversations (the chat and webhook runs) may work at the same time; empty means 4. More are queued; the chat always keeps a slot free for itself",
+        doc: "Web UI: how many conversations (the chat and webhook runs) may work at the same time; empty means 4. More are queued; the chat always keeps a slot free for itself. Applied when the program starts",
     },
     Var {
         name: "AGENT_TOOLS",
@@ -438,11 +438,6 @@ impl Config {
         }
     }
 
-    /// The named connections (the implicit `default` is not among them).
-    pub fn connections(&self) -> &Connections {
-        &self.connections
-    }
-
     /// A comma-separated list of hosts, trimmed and lowercase.
     #[cfg(feature = "javascript")]
     fn hosts(&self, name: &str) -> Vec<String> {
@@ -484,6 +479,7 @@ impl Config {
                     .as_deref(),
                 Some("1" | "true" | "yes")
             ),
+            ask_writes: false,
             secrets,
         })
     }
@@ -516,11 +512,10 @@ impl Config {
     /// The connection `name`: the implicit `default` made of the settings, or a named one.
     pub fn connection(&self, name: &str) -> Result<Connection, String> {
         if name != DEFAULT {
-            return self
-                .connections
-                .get(name)
-                .cloned()
-                .ok_or_else(|| format!("unknown connection {name:?} (see the connections on the settings page)"));
+            return self.connections.get(name).cloned().ok_or_else(|| {
+                let known: Vec<&str> = std::iter::once(DEFAULT).chain(self.connections.names()).collect();
+                format!("unknown connection {name:?}; available: {}", known.join(", "))
+            });
         }
         let kind = self.backend()?.kind();
         let (key, url) = match kind {
@@ -533,11 +528,6 @@ impl Config {
             base_url: self.get(url).map(str::to_owned),
             api_key: self.get(key).map(str::to_owned),
         })
-    }
-
-    /// The completion model for the configured backend; fails without its API key.
-    pub fn model(&self) -> Result<DynModel<Completion>, String> {
-        self.model_for(&ModelRef::default())
     }
 
     /// The completion model `model` refers to; fails without the connection's API key.
@@ -554,14 +544,9 @@ impl Config {
         self.model_for_unchecked(model)
     }
 
-    /// Like [`Config::model`], but with an empty API key where one is missing, so that the
+    /// Like [`Config::model_for`], but with an empty API key where one is missing, so that the
     /// web UI can start and the key can be entered on its settings page. Requests to the
     /// provider then fail with its own error.
-    pub fn model_unchecked(&self) -> Result<DynModel<Completion>, String> {
-        self.model_for_unchecked(&ModelRef::default())
-    }
-
-    /// Like [`Config::model_for`], without the check for the key.
     pub fn model_for_unchecked(&self, model: &ModelRef) -> Result<DynModel<Completion>, String> {
         let connection = self.connection(&model.connection)?;
         let name = model
@@ -724,11 +709,11 @@ mod tests {
     #[test]
     fn missing_api_key_is_an_error() {
         let err = config(&[("LLM_BACKEND", "anthropic")])
-            .model()
+            .model_for(&ModelRef::default())
             .err()
             .unwrap();
         assert!(err.contains("ANTHROPIC_API_KEY"), "{err}");
-        let err = config(&[("OPENAI_API_KEY", "")]).model().err().unwrap();
+        let err = config(&[("OPENAI_API_KEY", "")]).model_for(&ModelRef::default()).err().unwrap();
         assert!(err.contains("OPENAI_API_KEY"), "{err}");
     }
 
@@ -750,7 +735,7 @@ mod tests {
 
     #[test]
     fn ollama_needs_no_key() {
-        assert!(config(&[("LLM_BACKEND", "ollama")]).model().is_ok());
+        assert!(config(&[("LLM_BACKEND", "ollama")]).model_for(&ModelRef::default()).is_ok());
     }
 
     fn temp_file(name: &str) -> PathBuf {
@@ -799,6 +784,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
+    #[cfg(feature = "javascript")]
     #[test]
     fn secrets_are_never_listed_with_their_value() {
         let path = temp_file("secrets");
@@ -858,8 +844,8 @@ mod tests {
         assert_eq!((default.kind, default.base_url.as_deref(), default.api_key), (Kind::Ollama, Some("http://h:1"), None));
         let keyed = config(&[("OPENAI_API_KEY", "sk-d")]).connection(DEFAULT).unwrap();
         assert_eq!((keyed.kind, keyed.api_key.as_deref()), (Kind::OpenAI, Some("sk-d")));
-        // Existing setups keep working: `model()` is the model of the default reference.
-        assert!(plain.model().is_ok() && plain.model_for(&ModelRef::default()).is_ok());
+        // Existing setups keep working: the default reference is the configured backend and model.
+        assert!(plain.model_for(&ModelRef::default()).is_ok());
         assert!(config(&[("LLM_BACKEND", "gemini")]).connection(DEFAULT).is_err());
     }
 
@@ -875,10 +861,10 @@ mod tests {
         let err = config.model_for(&refer("keyless/x")).err().unwrap();
         assert!(err.contains("keyless") && err.contains("API key"), "{err}");
         let err = config.model_for(&refer("nope/x")).err().unwrap();
-        assert!(err.contains("unknown connection"), "{err}");
+        assert!(err.contains("unknown connection") && err.contains("available: default, keyless"), "{err}");
         // Unchecked models exist without a key, for the web UI.
         assert!(config.model_for_unchecked(&refer("keyless/x")).is_ok());
-        assert_eq!(config.connections().names().collect::<Vec<_>>(), ["keyless", "local", "openai"]);
+        assert_eq!(config.connections.names().collect::<Vec<_>>(), ["keyless", "local", "openai"]);
     }
 
     #[test]
@@ -898,6 +884,6 @@ mod tests {
         let config = config(&[("LLM_BACKEND", "anthropic")]);
         assert!(config.validate().is_ok());
         assert_eq!(config.problems().len(), 1);
-        assert!(config.model_unchecked().is_ok());
+        assert!(config.model_for_unchecked(&ModelRef::default()).is_ok());
     }
 }

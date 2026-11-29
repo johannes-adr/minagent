@@ -155,7 +155,8 @@ impl Skills {
     }
 }
 
-fn escape(s: &str) -> String {
+/// `s` for use inside the prompt's XML-like lists.
+pub(crate) fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

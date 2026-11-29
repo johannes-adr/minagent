@@ -8,6 +8,7 @@
 //! available inside an isolated container. Hooks live in `hooks.json` next to the settings
 //! file; see `frontend::hook_run` for how runs are queued and executed.
 
+use crate::agents::Profile;
 use crate::config::write_private;
 use crate::harness::{self, Toolset};
 use crate::tools::skills::SkillFilter;
@@ -66,7 +67,8 @@ pub fn path_for(config: &Path) -> PathBuf {
 }
 
 /// What happens when a run calls `execute_javascript` with `writes: true`.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// Ordered from the strictest to the most permissive.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Writes {
     /// The call is declined.
     Deny,
@@ -86,18 +88,23 @@ impl Writes {
         }
     }
 
+    /// `deny`, `approve` or `allow`.
+    pub fn parse(mode: &str) -> Result<Self, String> {
+        match mode {
+            "deny" => Ok(Self::Deny),
+            "approve" => Ok(Self::Approve),
+            "allow" => Ok(Self::Allow),
+            other => Err(format!("writes must be deny, approve or allow, not {other:?}")),
+        }
+    }
+
     /// The mode a hook's JSON asks for: `writes`, else the older `allow_writes` flag, else
     /// the default (`approve`). An unknown `writes` value is an error.
     fn from_json(value: &Value) -> Result<Self, String> {
         match &value["writes"] {
             Value::Null if value["allow_writes"] == true => Ok(Self::Allow),
             Value::Null => Ok(Self::default()),
-            Value::String(mode) => match mode.as_str() {
-                "deny" => Ok(Self::Deny),
-                "approve" => Ok(Self::Approve),
-                "allow" => Ok(Self::Allow),
-                other => Err(format!("writes must be deny, approve or allow, not {other:?}")),
-            },
+            Value::String(mode) => Self::parse(mode),
             _ => Err("writes must be deny, approve or allow".into()),
         }
     }
@@ -119,6 +126,9 @@ pub struct Hook {
     pub hosts: Vec<String>,
     /// What happens to scripts that change data (POST, PUT, ...) on those hosts.
     pub writes: Writes,
+    /// The agent profile a run works as (its instructions and model); its tools, skills and
+    /// hosts are narrowed by the hook's. `None` is the default agent.
+    pub agent: Option<String>,
     /// Where to POST the result of a run.
     pub callback_url: Option<String>,
     pub enabled: bool,
@@ -149,6 +159,7 @@ impl Hook {
             "skills": self.skills,
             "hosts": self.hosts,
             "writes": self.writes.name(),
+            "agent": self.agent,
             "callback_url": self.callback_url,
             "enabled": self.enabled,
             "timeout_minutes": self.timeout_minutes,
@@ -176,6 +187,7 @@ impl Hook {
             skills: strings("skills"),
             hosts: strings("hosts"),
             writes: Writes::from_json(value).unwrap_or_default(),
+            agent: value["agent"].as_str().map(str::to_owned),
             callback_url: value["callback_url"].as_str().map(str::to_owned),
             enabled: value["enabled"].as_bool().unwrap_or(true),
             timeout_minutes: value["timeout_minutes"].as_u64().unwrap_or(DEFAULT_TIMEOUT_MINUTES),
@@ -187,6 +199,25 @@ impl Hook {
     #[cfg(feature = "javascript")]
     pub fn js_settings(&self) -> crate::tools::execute_javascript::Settings {
         crate::tools::execute_javascript::settings_with(self.hosts.clone(), self.writes == Writes::Allow)
+    }
+
+    /// What a run of this hook may do when it works as the agent `profile`: only tools, skills
+    /// and hosts both allow (what the profile leaves open, the hook decides), and the stricter
+    /// of the two write modes.
+    pub fn narrowed_by(&self, profile: &Profile) -> Hook {
+        let within = |own: &[String], limit: &Option<Vec<String>>| -> Vec<String> {
+            match limit {
+                Some(limit) => own.iter().filter(|name| limit.contains(name)).cloned().collect(),
+                None => own.to_vec(),
+            }
+        };
+        Hook {
+            tools: within(&self.tools, &profile.tools),
+            skills: within(&self.skills, &profile.skills),
+            hosts: within(&self.hosts, &profile.hosts),
+            writes: self.writes.min(profile.writes.unwrap_or(self.writes)),
+            ..self.clone()
+        }
     }
 
     /// The tools of a run. `ask_user` is never there (nobody answers), and `execute` only
@@ -229,6 +260,7 @@ impl Hook {
 /// an existing one keeps its name and token.
 pub struct Fields {
     pub name: Option<String>,
+    pub agent: Option<String>,
     pub template: String,
     pub tools: Vec<String>,
     pub skills: Vec<String>,
@@ -265,6 +297,11 @@ impl Fields {
         {
             return Err("the name may have lowercase letters, digits, - and _ (at most 40)".into());
         }
+        let agent = match body["agent"].as_str().map(str::trim) {
+            None | Some("") => None,
+            Some(agent) if valid_name(agent) => Some(agent.to_owned()),
+            Some(_) => return Err("agent must be the name of an agent".into()),
+        };
         let template = body["template"].as_str().unwrap_or_default().trim().to_owned();
         if template.is_empty() {
             return Err("the prompt template is empty".into());
@@ -306,6 +343,7 @@ impl Fields {
         };
         Ok(Self {
             name,
+            agent,
             template,
             tools,
             skills,
@@ -374,6 +412,7 @@ impl Hooks {
             skills: fields.skills,
             hosts: fields.hosts,
             writes: fields.writes,
+            agent: fields.agent,
             callback_url: fields.callback_url,
             enabled: fields.enabled,
             timeout_minutes: fields.timeout_minutes,
@@ -629,6 +668,69 @@ mod tests {
         hook.tools = vec!["execute".into(), "ask_user".into(), "use_skill".into()];
         assert_eq!(hook.toolset(false).names(), ["use_skill"]);
         assert_eq!(hook.toolset(true).names(), ["execute", "use_skill"]);
+    }
+
+    fn profile(extra: &str) -> Profile {
+        let text = format!("---\nname: p\ndescription: d\n{extra}\n---\n");
+        crate::agents::parse(&text, "p").unwrap()
+    }
+
+    fn narrowing_hook() -> Hook {
+        let mut hook = Hooks::load(temp("narrow")).unwrap()
+            .upsert(fields(json!({"agent": "p"})).unwrap(), || "t".into()).unwrap().0;
+        hook.tools = vec!["execute_javascript".into(), "use_skill".into(), "agent".into()];
+        hook.skills = vec!["a".into(), "b".into()];
+        hook.hosts = vec!["x.com".into(), "y.com".into()];
+        hook
+    }
+
+    #[test]
+    fn an_agents_limits_narrow_the_hook_and_never_widen_it() {
+        let hook = narrowing_hook();
+        assert_eq!(hook.agent.as_deref(), Some("p"));
+        // A profile that says nothing leaves the hook as it is.
+        let same = hook.narrowed_by(&profile(""));
+        assert_eq!((&same.tools, &same.skills, &same.hosts, same.writes), (&hook.tools, &hook.skills, &hook.hosts, hook.writes));
+        // What the profile lists is the most the run gets: the intersection, whatever else the hook lists.
+        let narrowed = hook.narrowed_by(&profile("tools: [use_skill, execute]\nskills: [b, c]\nhosts: [y.com, z.com]"));
+        assert_eq!(narrowed.tools, ["use_skill"]);
+        assert_eq!(narrowed.skills, ["b"]);
+        assert_eq!(narrowed.hosts, ["y.com"]);
+        // An empty list in the profile leaves nothing.
+        let none = hook.narrowed_by(&profile("tools: []\nhosts: []"));
+        assert!(none.tools.is_empty() && none.hosts.is_empty());
+        // The stricter write mode wins, from either side.
+        for (hook_mode, agent_mode, expected) in [
+            (Writes::Allow, "deny", Writes::Deny),
+            (Writes::Allow, "approve", Writes::Approve),
+            (Writes::Approve, "allow", Writes::Approve),
+            (Writes::Deny, "allow", Writes::Deny),
+        ] {
+            let mut hook = narrowing_hook();
+            hook.writes = hook_mode;
+            assert_eq!(hook.narrowed_by(&profile(&format!("writes: {agent_mode}"))).writes, expected);
+        }
+        // The narrowed hook builds the run's tools, with ask_user and execute handled as before.
+        let toolset = narrowed.toolset(false);
+        assert_eq!(toolset.names(), ["use_skill"]);
+        assert!(toolset.skills().allows("b") && !toolset.skills().allows("a"));
+    }
+
+    #[test]
+    fn a_hooks_agent_is_checked_stored_and_listed() {
+        assert_eq!(fields(json!({})).unwrap().agent, None);
+        assert_eq!(fields(json!({"agent": " "})).unwrap().agent, None);
+        assert_eq!(fields(json!({"agent": " haushalt "})).unwrap().agent.as_deref(), Some("haushalt"));
+        assert!(fields(json!({"agent": "Not A Name"})).is_err());
+        let path = temp("agent");
+        let mut hooks = Hooks::load(path.clone()).unwrap();
+        let (hook, _) = hooks.upsert(fields(json!({"agent": "haushalt"})).unwrap(), || "t".into()).unwrap();
+        assert_eq!(hook.to_public()["agent"], "haushalt");
+        assert_eq!(Hooks::load(path.clone()).unwrap().get("gh").unwrap().agent.as_deref(), Some("haushalt"));
+        // Hooks stored before agents existed have none.
+        std::fs::write(&path, r#"{"hooks":[{"name":"old","token_hash":"h","template":"t"}]}"#).unwrap();
+        assert_eq!(Hooks::load(path.clone()).unwrap().get("old").unwrap().agent, None);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

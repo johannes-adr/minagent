@@ -1,6 +1,7 @@
 //! The `agent` tool: runs a task in a subagent with its own fresh context and returns
 //! only the subagent's final report. Blocking: the call waits until the subagent is done.
 
+use crate::agents;
 use crate::frontend::{Event, Frontend, Scoped};
 use crate::harness::{self, Approval, Context, Toolset, INVALID_TOOL_CALL_RETRIES, ToolPolicy};
 use rig_core::DynModel;
@@ -15,6 +16,8 @@ const SUBAGENT_NOTE: &str = "\n\n# Subagent\n\nYou are a subagent. Complete the 
 
 const DESCRIPTION: &str = "Delegate a self-contained task to a subagent that works in its own fresh context and returns only its final report. The subagent has the same tools as you (`execute`, `use_skill`) but does not see this conversation; the call blocks until it is done.
 
+By default the subagent is a copy of you. With `agent` it works as one of the agents listed in the system prompt, with that agent's instructions, model and tools (never more than yours).
+
 Use it for large searches or exploration, reading many files or long logs, and independent sub-tasks whose details you do not need afterwards. This keeps your own context small.
 Do not use it for simple lookups (run `execute` yourself) or for tasks that need the conversation's context; if you delegate such a task anyway, put everything the subagent needs into `prompt`.
 
@@ -28,6 +31,9 @@ pub(crate) struct AgentArgs {
     description: String,
     /// The complete, self-contained task. The subagent does not see the conversation, so include all context it needs and say what the final report must contain.
     prompt: String,
+    /// The agent to run as, one of those listed in the system prompt; omit it for a copy of yourself.
+    #[serde(default)]
+    agent: Option<String>,
 }
 
 /// A subagent id that is unique across restarts too, as sessions are saved with theirs.
@@ -66,16 +72,24 @@ impl Subagent {
     }
 
     /// Runs `prompt` in a fresh agent (no `agent` tool, so no nesting) and returns its final text.
-    /// What the subagent does is reported to the frontend under `id`.
-    async fn run(&self, id: &str, prompt: &str) -> Result<String, String> {
+    /// What the subagent does is reported to the frontend under `id`. With `agent` it is that
+    /// profile's agent: its model and instructions, and the tools and skills it shares with this one.
+    async fn run(&self, id: &str, prompt: &str, agent: Option<&str>) -> Result<String, String> {
         let frontend: Arc<dyn Frontend> =
             Arc::new(Scoped::new(self.frontend.clone(), id.to_owned()));
-        let agent = harness::subagent(
-            self.model.clone(),
-            &self.preamble,
-            frontend.clone(),
-            &self.enabled,
-        );
+        let (model, preamble, tools) = match agent {
+            None => (self.model.clone(), self.preamble.clone(), self.enabled.clone()),
+            Some(name) => {
+                let directory = self
+                    .enabled
+                    .agents()
+                    .ok_or("there are no other agents: start the subagent without `agent`")?;
+                let setup = (directory.resolve)(name)?;
+                let preamble = format!("{}{SUBAGENT_NOTE}", setup.preamble);
+                (setup.model, preamble, setup.tools.within(&self.enabled))
+            }
+        };
+        let agent = harness::subagent(model, &preamble, frontend.clone(), &tools);
         let mut stream = agent
             .prompt(prompt)
             .max_invalid_tool_call_retries(INVALID_TOOL_CALL_RETRIES)
@@ -96,8 +110,22 @@ impl ToolPolicy for Subagent {
         "Use `agent` to delegate self-contained tasks (large searches, reading many files) to a subagent that only reports back its result.".to_owned()
     }
 
+    /// The sentence above, and the agents a subagent can be started as.
+    fn instance_prompt(&self, context: &Context) -> String {
+        let base = Self::prompt(context);
+        match self.enabled.agents() {
+            Some(directory) if !directory.entries.is_empty() => {
+                format!("{base}\n\n{}", agents::prompt(&directory.entries))
+            }
+            _ => base,
+        }
+    }
+
     fn approval(args: &AgentArgs, _context: &Context) -> Approval {
-        Approval::auto(format!("[subagent] {}", args.description))
+        match &args.agent {
+            Some(agent) => Approval::auto(format!("[subagent: {agent}] {}", args.description)),
+            None => Approval::auto(format!("[subagent] {}", args.description)),
+        }
     }
 }
 
@@ -127,7 +155,7 @@ impl Tool for Subagent {
             description: args.description.clone(),
             prompt: args.prompt.clone(),
         });
-        let result = self.run(&id, &args.prompt).await;
+        let result = self.run(&id, &args.prompt, args.agent.as_deref()).await;
         self.frontend.emit(Event::SubagentFinished {
             agent: id,
             failed: result.is_err(),
@@ -198,12 +226,80 @@ mod tests {
         );
     }
 
+    /// With `agent` the subagent works as that profile (its instructions and model), but with only the
+    /// tools and skills its caller has too; the caller's system prompt lists the profiles.
+    #[tokio::test]
+    async fn a_subagent_can_work_as_another_agent_within_the_callers_tools() {
+        let model = MockCompletionModel::from_stream_turns([
+            turn(MockStreamEvent::tool_call("t1", "agent", rig_core::serde_json::json!({"description": "d", "prompt": "do it", "agent": "x"}))),
+            turn(MockStreamEvent::text("x report")),
+            turn(MockStreamEvent::text("done")),
+        ]);
+        let recorded = model.clone();
+        let other = MockCompletionModel::from_stream_turns([turn(MockStreamEvent::text("x report"))]);
+        let other_recorded = other.clone();
+        let profile = harness::Setup {
+            model: other.into(),
+            preamble: "X-RULES".into(),
+            tools: Toolset::only(Some(vec!["use_skill".into(), "execute".into()])),
+            window: None,
+            configured_model: false,
+        };
+        let directory = harness::Directory {
+            entries: vec![("x".into(), "Does <x> things".into())],
+            resolve: Arc::new(move |name| {
+                if name == "x" { Ok(profile.clone()) } else { Err(format!("unknown agent {name:?}")) }
+            }),
+        };
+        let caller = Toolset::only(Some(vec!["use_skill".into(), "agent".into()])).with_agents(Some(Arc::new(directory)));
+        let setup = harness::Setup {
+            model: model.into(),
+            preamble: "BASE".into(),
+            tools: caller,
+            window: None,
+            configured_model: true,
+        };
+        let mut session = Session::from_setup(setup, Arc::new(Silent));
+        session.prompt("go".into()).await.expect("run must succeed");
+
+        // The caller lists the agents, escaped, and its own model ran only its own two turns.
+        let main = format!("{:?}", recorded.requests()[0].chat_history);
+        assert!(main.contains("<name>x</name>") && main.contains("Does &lt;x&gt; things"), "{main}");
+        assert_eq!(recorded.request_count(), 2);
+        // The subagent ran on the other agent's model, with its instructions and the shared tools only.
+        let sub = &other_recorded.requests()[0];
+        assert_eq!(tool_names(sub), ["use_skill"]);
+        assert!(format!("{:?}", sub.chat_history).contains("X-RULES"));
+        assert!(format!("{:?}", recorded.requests()[1].chat_history).contains("x report"));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_agent_or_none_at_all_is_reported_to_the_caller() {
+        let named = |agent: &str, directory: Option<harness::Directory>| {
+            let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+            let tools = Toolset::default().with_agents(directory.map(Arc::new));
+            let args = AgentArgs { description: "x".into(), prompt: "y".into(), agent: Some(agent.into()) };
+            async move {
+                Subagent::new(model.into(), "BASE", Arc::new(Silent), tools)
+                    .call(&mut ToolContext::new(), args)
+                    .await
+                    .unwrap()
+            }
+        };
+        let out = named("x", None).await;
+        assert!(out.starts_with("The subagent failed:") && out.contains("without `agent`"), "{out}");
+        let directory = harness::Directory { entries: vec![], resolve: Arc::new(|name| Err(format!("unknown agent {name:?}"))) };
+        let out = named("nope", Some(directory)).await;
+        assert!(out.contains("unknown agent \"nope\""), "{out}");
+    }
+
     /// Runs `Subagent::call` on a model scripted with `turns` and returns the tool output.
     async fn call_with(turns: Vec<Vec<MockStreamEvent>>) -> String {
         let model = MockCompletionModel::from_stream_turns(turns);
         let args = AgentArgs {
             description: "x".into(),
             prompt: "y".into(),
+            agent: None,
         };
         let mut context = ToolContext::new();
         Subagent::new(model.into(), "BASE", Arc::new(Silent), Toolset::default())

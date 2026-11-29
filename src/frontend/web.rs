@@ -5,8 +5,9 @@
 //! JSON events over server-sent events (`GET /api/events`) and talks back with
 //! `POST /api/prompt`, `POST /api/approve`, `POST /api/answer` and `POST /api/cancel`; webhook
 //! runs that wait for a write to be approved are listed by `GET /api/approvals` and decided by
-//! `POST /api/approvals/decide`. Like the terminal UI there is one
-//! session; every browser tab shows it, and a reloaded tab gets the whole transcript replayed.
+//! `POST /api/approvals/decide`. The page shows one chat session; every browser tab shows it,
+//! and a reloaded tab gets the whole transcript replayed. Webhook runs are conversations of
+//! their own and work in parallel to it (see `manager`).
 //!
 //! Whoever can call the API can make the agent run commands, so all of it needs a token
 //! (header `x-token`, or `?token=` for the event stream): the one a login returns (see
@@ -14,15 +15,19 @@
 //! (not shown anywhere; the tests use it). Only the static page and the login endpoints are
 //! served without it.
 
-use crate::frontend::{ContextUsage, Event, Frontend, Question, ToolCall};
+use crate::agents::{self, DEFAULT};
 use crate::config::Config;
+use crate::connections::{self, Connections, Edit};
+use crate::factory::Factory;
 use crate::frontend::auth::{self, Auth, LoginError, SetupError};
 use crate::frontend::files::{Area, FileError};
 use crate::frontend::hook_run::{self, Job, Task};
+use crate::frontend::manager::{Enqueue, Manager};
+use crate::frontend::{ContextUsage, Event, Frontend, Question, ToolCall};
 use crate::hooks::{self, Fields, Hooks};
 use crate::tools::skills;
 use crate::update;
-use crate::harness::{self, Context, Session, Toolset};
+use crate::harness::{self, Context, Session, Setup, Toolset};
 use crate::sessions::{self, Choices, Store};
 use crate::thinking::{self, Thinking};
 use axum::body::Bytes;
@@ -37,14 +42,13 @@ use futures::future::BoxFuture;
 use futures::{Stream, StreamExt};
 use rig_core::serde_json::{self, Value, json};
 use rust_embed::RustEmbed;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
 /// The receiving end of what the browser asks for, see [`Web::new`].
@@ -60,7 +64,6 @@ pub const DEFAULT_ADDR: &str = "127.0.0.1:8080";
 /// Tool output sent to the browser is cut to this many bytes (the model still gets all of it).
 const MAX_OUTPUT: usize = 20_000;
 
-#[derive(Default)]
 struct Inner {
     /// Every event so far, replayed to browsers that connect later. Adjacent answer
     /// fragments are merged.
@@ -82,15 +85,35 @@ struct Inner {
     default_tools: Option<Vec<String>>,
     /// The skills the configuration disables.
     default_disabled_skills: Vec<String>,
-    /// What the shown session uses instead of the defaults.
+    /// What the shown session uses instead of the defaults, and its agent.
     choices: Choices,
+    /// Whether the shown session's model is the configured one (the thinking levels are its).
+    configured_model: bool,
 }
 
-/// What the worker does, one at a time.
+impl Default for Inner {
+    fn default() -> Self {
+        Self {
+            log: Vec::new(),
+            approvals: HashMap::new(),
+            questions: HashMap::new(),
+            context: None,
+            session_id: None,
+            thinking: None,
+            think: None,
+            default_tools: None,
+            default_disabled_skills: Vec::new(),
+            choices: Choices::default(),
+            configured_model: true,
+        }
+    }
+}
+
+/// What the chat's worker does, one at a time.
 pub enum Command {
     Prompt(String),
-    /// Shows a stored session, or a new one for `None`.
-    Switch(Option<String>),
+    /// Shows a stored session, or a new one (with `agent`, else the default one) for no `id`.
+    Switch { id: Option<String>, agent: Option<String> },
     Delete(String),
     /// Gives the shown session its own tools; `None` goes back to the configured ones.
     SetTools(Option<Vec<String>>),
@@ -116,15 +139,14 @@ pub struct Web {
     cancel: Notify,
     /// The settings file the settings page edits.
     config_path: PathBuf,
-    /// Set when skills were edited: the agent is rebuilt before the next prompt, so that
-    /// its system prompt lists them.
-    skills_dirty: AtomicBool,
-    /// The webhooks (`hooks.json` next to the settings file) and the runs waiting for the worker.
+    /// Set when skills or agent profiles were edited: the agent is rebuilt before the next
+    /// prompt, so that its system prompt lists them.
+    setup_dirty: AtomicBool,
+    /// The webhooks (`hooks.json` next to the settings file).
     hooks: Mutex<Hooks>,
-    jobs: Mutex<VecDeque<Job>>,
-    jobs_ready: Notify,
-    /// The webhook run the worker is busy with, if any.
-    running: hook_run::Running,
+    /// Makes the agents' setups, and runs the webhook runs next to the chat.
+    factory: Arc<Factory>,
+    manager: Arc<Manager>,
     /// The newest release, asked for at most once per hour.
     latest: update::Latest,
 }
@@ -133,11 +155,13 @@ impl Web {
     /// Returns the frontend and the receiving end of the prompts the browser submits,
     /// which [`run`] feeds to the session.
     pub fn new(
+        factory: Arc<Factory>,
         store: Store,
         thinking: Option<Thinking>,
         config_path: PathBuf,
     ) -> io::Result<(Arc<Self>, Inbox)> {
         let (commands, inbox) = mpsc::unbounded_channel();
+        let max = factory.config().max_parallel().unwrap_or(crate::config::DEFAULT_MAX_PARALLEL);
         let web = Self {
             token: random_token()?,
             auth: Auth::load(auth::path_for(&config_path))?,
@@ -148,14 +172,13 @@ impl Web {
             live: broadcast::channel(4096).0,
             busy: AtomicBool::new(false),
             commands,
+            manager: Manager::new(factory.clone(), store.clone(), max),
+            factory,
             store,
             cancel: Notify::new(),
             config_path: config_path.clone(),
-            skills_dirty: AtomicBool::new(false),
+            setup_dirty: AtomicBool::new(false),
             hooks: Mutex::new(Hooks::load(hooks::path_for(&config_path)).map_err(io::Error::other)?),
-            jobs: Mutex::default(),
-            jobs_ready: Notify::new(),
-            running: Mutex::default(),
             latest: update::Latest::default(),
         };
         Ok((Arc::new(web), inbox))
@@ -177,9 +200,10 @@ impl Web {
         let _ = self.live.send(event);
     }
 
-    /// The thinking slider's state, if the model has levels.
+    /// The thinking slider's state, if the model has levels. They belong to the configured
+    /// model, so an agent with another one has none.
     fn thinking_event(&self, inner: &Inner) -> Option<Value> {
-        let thinking = inner.thinking.as_ref()?;
+        let thinking = inner.thinking.as_ref().filter(|_| inner.configured_model)?;
         Some(json!({
             "type": "thinking",
             "levels": thinking.levels,
@@ -222,25 +246,57 @@ impl Web {
         })
     }
 
-    /// Tells the pages which skills exist (after the file browser changed some).
+    /// The agents to choose from and the one the shown session talks to, for the page's
+    /// agent menu, and why some profiles are not listed.
+    fn agents_event(&self, inner: &Inner) -> Value {
+        let agents = self.factory.agents();
+        let available: Vec<Value> = agents
+            .entries()
+            .into_iter()
+            .map(|(name, description)| json!({"name": name, "description": description}))
+            .collect();
+        json!({
+            "type": "agents",
+            "available": available,
+            "current": inner.choices.agent,
+            "warnings": agents.warnings,
+        })
+    }
+
+    /// Tells the pages which skills and agents exist (after the file browser changed some).
     fn skills_changed(&self) {
         let inner = self.inner.lock().unwrap();
         let _ = self.live.send(Self::skills_event(&inner));
+        let _ = self.live.send(self.agents_event(&inner));
     }
 
-    /// Sets what the configuration enables, for sessions without their own choice: the
+    /// Sets what the shown session's agent enables, for a session without its own choice: the
     /// tools (`None`: all) and the skills that are switched off.
-    pub fn set_defaults(&self, tools: Option<Vec<String>>, disabled_skills: Vec<String>) {
+    pub fn set_defaults(&self, setup: &Setup) {
+        let all: Vec<String> = skills::discover(std::path::Path::new(skills::DIR))
+            .skills
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
         let mut inner = self.inner.lock().unwrap();
-        inner.default_tools = tools;
-        inner.default_disabled_skills = disabled_skills;
+        inner.default_tools = setup.tools.listed();
+        inner.default_disabled_skills = setup.tools.skills().switched_off(&all);
+        inner.configured_model = setup.configured_model;
         let _ = self.live.send(Self::tools_event(&inner));
         let _ = self.live.send(Self::skills_event(&inner));
     }
 
-    /// The `think` value for the next prompt; `None` while the user hasn't chosen.
+    /// Makes `agent` (with this `setup`) the one the first chat talks to.
+    pub fn use_agent(&self, agent: &str, setup: &Setup) {
+        self.inner.lock().unwrap().choices.agent = agent.to_owned();
+        self.set_defaults(setup);
+    }
+
+    /// The `think` value for the next prompt; `None` while the user hasn't chosen (or the
+    /// agent's model is not the one the levels belong to).
     fn think_param(&self) -> Option<Value> {
-        let level = self.inner.lock().unwrap().think.clone()?;
+        let inner = self.inner.lock().unwrap();
+        let level = inner.think.clone().filter(|_| inner.configured_model)?;
         Some(thinking::param(&level))
     }
 
@@ -251,6 +307,7 @@ impl Web {
         events.extend(self.thinking_event(&inner));
         events.push(Self::tools_event(&inner));
         events.push(Self::skills_event(&inner));
+        events.push(self.agents_event(&inner));
         events.extend(inner.log.clone());
         events.extend(inner.context.clone());
         events.push(json!({"type": "status", "busy": self.busy.load(Ordering::SeqCst)}));
@@ -271,8 +328,11 @@ impl Web {
         inner.context = context;
         inner.choices = choices;
         let _ = self.live.send(session_event(&inner.session_id));
+        let thinking = self.thinking_event(&inner);
+        let _ = self.live.send(thinking.unwrap_or_else(|| json!({"type": "thinking", "levels": []})));
         let _ = self.live.send(Self::tools_event(&inner));
         let _ = self.live.send(Self::skills_event(&inner));
+        let _ = self.live.send(self.agents_event(&inner));
         for event in inner.log.iter().chain(&inner.context) {
             let _ = self.live.send(event.clone());
         }
@@ -722,7 +782,7 @@ async fn set_tools(State(web): State<Arc<Web>>, Json(body): Json<Value>) -> Stat
     queue(&web, Command::SetTools(tools))
 }
 
-/// Runs a file operation on the area named by the body's `root` (`skills` or `work`).
+/// Runs a file operation on the area named by the body's `root` (`skills`, `agents` or `work`).
 fn file_op(
     web: &Web,
     body: &Value,
@@ -731,12 +791,12 @@ fn file_op(
 ) -> Response {
     let root = body["root"].as_str().unwrap_or_default();
     let Some(area) = Area::named(root) else {
-        return error(StatusCode::BAD_REQUEST, "root must be skills or work");
+        return error(StatusCode::BAD_REQUEST, "root must be skills, agents or work");
     };
     match op(&area, body) {
         Ok(value) => {
-            if changes && root == "skills" {
-                web.skills_dirty.store(true, Ordering::SeqCst);
+            if changes && matches!(root, "skills" | "agents") {
+                web.setup_dirty.store(true, Ordering::SeqCst);
                 web.skills_changed();
             }
             Json(value).into_response()
@@ -802,25 +862,26 @@ async fn files_rename(State(web): State<Arc<Web>>, Json(body): Json<Value>) -> R
 /// Queues a run of `hook` for `prompt`. The session exists at once, as "queued", so the
 /// caller can be told its id. `Err` when too many runs are waiting.
 fn enqueue(web: &Web, hook: hooks::Hook, prompt: String) -> Result<(String, usize), StatusCode> {
-    let mut jobs = web.jobs.lock().unwrap();
-    if jobs.len() >= hooks::MAX_QUEUE {
-        return Err(StatusCode::TOO_MANY_REQUESTS);
-    }
-    let session_id = web.store.new_id();
-    let log = hook_run::queued_log(&hook, &prompt, "queued");
-    web.store
-        .save(&session_id, &[], &log, None, &Choices::default(), None)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    jobs.push_back(Job {
-        hook,
-        session_id: session_id.clone(),
-        task: Task::Start(prompt),
+    let mut session_id = String::new();
+    let position = web.manager.enqueue(|_| {
+        session_id = web.store.new_id();
+        let log = hook_run::queued_log(&hook, &prompt, "queued");
+        let choices = Choices::for_agent(hook.agent.as_deref().unwrap_or(DEFAULT));
+        web.store.save(&session_id, &[], &log, None, &choices, None)?;
+        Ok::<_, std::io::Error>(Job {
+            hook,
+            session_id: session_id.clone(),
+            task: Task::Start(prompt),
+        })
     });
-    let position = jobs.len();
-    drop(jobs);
-    web.jobs_ready.notify_one();
-    web.sessions_changed();
-    Ok((session_id, position))
+    match position {
+        Ok(position) => {
+            web.sessions_changed();
+            Ok((session_id, position))
+        }
+        Err(Enqueue::Full) => Err(StatusCode::TOO_MANY_REQUESTS),
+        Err(Enqueue::Failed(_)) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    }
 }
 
 /// The token of a webhook request: `Authorization: Bearer <token>`, `X-Hook-Token` or `?token=`.
@@ -889,7 +950,8 @@ async fn hooks_list(State(web): State<Arc<Web>>) -> Json<Value> {
         "isolated": Context::from_env().isolated,
         "tools": harness::tool_names().into_iter().filter(|t| *t != "ask_user").collect::<Vec<_>>(),
         "skills": Web::skills_event(&web.inner.lock().unwrap())["available"].clone(),
-        "queued": web.jobs.lock().unwrap().len(),
+        "agents": web.factory.agents().entries().into_iter().map(|(name, _)| name).collect::<Vec<_>>(),
+        "queued": web.manager.queued(),
         "max_queue": hooks::MAX_QUEUE,
         "builtin": hooks::builtin(),
     }))
@@ -901,6 +963,11 @@ async fn hooks_save(State(web): State<Arc<Web>>, Json(body): Json<Value>) -> Res
         Ok(fields) => fields,
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
+    if let Some(agent) = fields.agent.as_deref()
+        && !web.factory.agents().knows(agent)
+    {
+        return error(StatusCode::BAD_REQUEST, format!("there is no agent {agent:?}"));
+    }
     let mut hooks = web.hooks.lock().unwrap();
     let exists = fields.name.as_deref().is_some_and(|n| hooks.get(n).is_some());
     if body["create"] == true && exists {
@@ -937,14 +1004,7 @@ async fn hooks_delete(State(web): State<Arc<Web>>, Json(body): Json<Value>) -> R
 /// The webhook runs waiting for the user's decision, oldest first, as the approvals page
 /// shows them. A run whose decision is queued no longer counts.
 async fn approvals_list(State(web): State<Arc<Web>>) -> Json<Value> {
-    let decided: Vec<String> = web
-        .jobs
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|job| matches!(job.task, Task::Resume { .. }))
-        .map(|job| job.session_id.clone())
-        .collect();
+    let decided = web.manager.deciding();
     let approvals: Vec<Value> = web
         .store
         .waiting()
@@ -991,18 +1051,20 @@ async fn approvals_decide(State(web): State<Arc<Web>>, Json(body): Json<Value>) 
         }
         Some(hook) => hook,
     };
-    let mut jobs = web.jobs.lock().unwrap();
-    if jobs.iter().any(|job| job.session_id == id) {
-        return error(StatusCode::CONFLICT, "this session was decided already");
+    let queued = web.manager.enqueue(|jobs| {
+        if jobs.iter().any(|job| job.session_id == id) {
+            return Err("this session was decided already");
+        }
+        Ok(Job { hook, session_id: id.to_owned(), task: Task::Resume { pending, approve, comment } })
+    });
+    match queued {
+        Ok(_) => {
+            web.sessions_changed();
+            (StatusCode::ACCEPTED, Json(json!({}))).into_response()
+        }
+        Err(Enqueue::Full) => error(StatusCode::TOO_MANY_REQUESTS, "too many runs are waiting"),
+        Err(Enqueue::Failed(why)) => error(StatusCode::CONFLICT, why),
     }
-    if jobs.len() >= hooks::MAX_QUEUE {
-        return error(StatusCode::TOO_MANY_REQUESTS, "too many runs are waiting");
-    }
-    jobs.push_back(Job { hook, session_id: id.to_owned(), task: Task::Resume { pending, approve, comment } });
-    drop(jobs);
-    web.jobs_ready.notify_one();
-    web.sessions_changed();
-    (StatusCode::ACCEPTED, Json(json!({}))).into_response()
 }
 
 /// `{"disabled": ["paperless"]}` switches those skills off for the shown session,
@@ -1026,6 +1088,7 @@ fn config_json(web: &Web, config: &Config) -> Value {
         "problems": config.problems(),
         "tools": harness::tool_names(),
         "skills": skills::discover(std::path::Path::new(skills::DIR)).skills.into_iter().map(|s| s.name).collect::<Vec<_>>(),
+        "max_parallel": web.manager.max(),
     })
 }
 
@@ -1062,10 +1125,93 @@ async fn put_config(State(web): State<Arc<Web>>, Json(body): Json<Value>) -> Res
     }
 }
 
+/// The named connections as the settings page lists them: never with their keys.
+fn connections_json(connections: &Connections) -> Value {
+    json!({
+        "connections": connections.to_public(),
+        "kinds": connections::Kind::ALL.map(connections::Kind::name),
+    })
+}
+
+async fn connections_list(State(web): State<Arc<Web>>) -> Response {
+    match Connections::load(&connections::path_for(&web.config_path)) {
+        Ok(connections) => Json(connections_json(&connections)).into_response(),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+/// Applies the connections just saved: the agent is rebuilt for the next message.
+fn connections_changed(web: &Web, connections: &Connections) -> Response {
+    let config = match Config::load_from(&web.config_path) {
+        Ok(config) => config,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    match queue(web, Command::Reload(Box::new(config))) {
+        StatusCode::ACCEPTED => Json(connections_json(connections)).into_response(),
+        other => error(other, "saved, but the agent was busy: restart it to apply"),
+    }
+}
+
+/// `{"create": true, "name", "kind", "base_url", "api_key"}` adds a connection, without `create`
+/// it changes one. A missing `api_key` keeps the stored one, an empty one removes it.
+async fn connections_save(State(web): State<Arc<Web>>, Json(body): Json<Value>) -> Response {
+    let edit = match Edit::parse(&body) {
+        Ok(edit) => edit,
+        Err(e) => return error(StatusCode::BAD_REQUEST, e),
+    };
+    if web.busy.load(Ordering::SeqCst) {
+        return error(StatusCode::CONFLICT, "wait for the agent to finish");
+    }
+    let path = connections::path_for(&web.config_path);
+    let mut connections = match Connections::load(&path) {
+        Ok(connections) => connections,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let create = body["create"] == true;
+    match (create, connections.get(&edit.name).is_some()) {
+        (true, true) => return error(StatusCode::CONFLICT, "a connection with this name exists"),
+        (false, false) => return error(StatusCode::NOT_FOUND, "no such connection"),
+        _ => {}
+    }
+    match connections.upsert(&path, edit, create) {
+        Ok(()) => connections_changed(&web, &connections),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+/// `{"name"}` removes a connection that no agent uses.
+async fn connections_delete(State(web): State<Arc<Web>>, Json(body): Json<Value>) -> Response {
+    let name = body["name"].as_str().unwrap_or_default();
+    if web.busy.load(Ordering::SeqCst) {
+        return error(StatusCode::CONFLICT, "wait for the agent to finish");
+    }
+    let agents = web.factory.agents();
+    if let Some(user) = agents.profiles.iter().find(|p| p.llm.as_ref().is_some_and(|l| l.connection == name)) {
+        return error(StatusCode::CONFLICT, format!("the agent {} uses this connection", user.name));
+    }
+    let path = connections::path_for(&web.config_path);
+    let mut connections = match Connections::load(&path) {
+        Ok(connections) => connections,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    match connections.remove(&path, name) {
+        Ok(()) => connections_changed(&web, &connections),
+        Err(e) => error(StatusCode::NOT_FOUND, e),
+    }
+}
+
+/// The agent profiles (without their instructions) and why others were skipped.
+async fn agents_list(State(web): State<Arc<Web>>) -> Json<Value> {
+    let agents = web.factory.agents();
+    Json(json!({
+        "agents": agents.profiles.iter().map(agents::Profile::to_public).collect::<Vec<_>>(),
+        "warnings": agents.warnings,
+    }))
+}
+
 async fn list_sessions(State(web): State<Arc<Web>>) -> Json<Value> {
     let current = web.inner.lock().unwrap().session_id.clone();
-    let running = web.running.lock().unwrap().as_ref().map(|(id, _)| id.clone());
-    Json(json!({"current": current, "running": running, "sessions": web.store.list()}))
+    Json(json!({"current": current, "running": web.manager.running(), "sessions": web.store.list()}))
 }
 
 /// `{"id": "..."}`: a session's transcript for looking at it, whatever the agent is doing.
@@ -1079,14 +1225,7 @@ async fn view_session(State(web): State<Arc<Web>>, Json(body): Json<Value>) -> R
     if web.inner.lock().unwrap().session_id.as_deref() == Some(id) {
         return Json(json!({"id": id, "live": true})).into_response();
     }
-    let run = web
-        .running
-        .lock()
-        .unwrap()
-        .as_ref()
-        .filter(|(running, _)| running == id)
-        .map(|(_, run)| run.clone());
-    if let Some(run) = run {
+    if let Some(run) = web.manager.run(id) {
         return Json(json!({"id": id, "running": true, "log": run.snapshot()})).into_response();
     }
     match web.store.load(id) {
@@ -1112,14 +1251,19 @@ fn queue(web: &Web, command: Command) -> StatusCode {
     StatusCode::ACCEPTED
 }
 
-/// `{"id": "..."}` opens that session, no id starts a new one.
+/// `{"id": "..."}` opens that session, no id starts a new one, with the agent `{"agent": "..."}`
+/// names (the default one without).
 async fn open_session(State(web): State<Arc<Web>>, Json(body): Json<Value>) -> StatusCode {
     let id = match body["id"].as_str() {
         Some(id) if sessions::valid_id(id) => Some(id.to_owned()),
         Some(_) => return StatusCode::BAD_REQUEST,
         None => None,
     };
-    queue(&web, Command::Switch(id))
+    let agent = body["agent"].as_str().map(str::to_owned);
+    if agent.as_deref().is_some_and(|a| !web.factory.agents().knows(a)) {
+        return StatusCode::BAD_REQUEST;
+    }
+    queue(&web, Command::Switch { id, agent })
 }
 
 async fn delete_session(State(web): State<Arc<Web>>, Json(body): Json<Value>) -> StatusCode {
@@ -1147,6 +1291,10 @@ fn router(web: Arc<Web>) -> Router {
         .route("/tools", post(set_tools))
         .route("/skills", post(set_skills))
         .route("/config", get(get_config).put(put_config))
+        .route("/connections", get(connections_list))
+        .route("/connections/save", post(connections_save))
+        .route("/connections/delete", post(connections_delete))
+        .route("/agents", get(agents_list))
         .route("/hooks", get(hooks_list))
         .route("/hooks/save", post(hooks_save))
         .route("/hooks/token", post(hooks_token))
@@ -1179,30 +1327,11 @@ fn router(web: Arc<Web>) -> Router {
         .fallback(static_file)
 }
 
-/// Runs what the browser asks for, one at a time. A cancelled prompt stays in
-/// the session's history as its input plus a digest of what it did.
+/// Runs what the browser asks for, one at a time: the chat is a conversation of its own, next
+/// to the webhook runs (see `manager`). A cancelled prompt stays in the session's history as
+/// its input plus a digest of what it did.
 async fn worker(web: Arc<Web>, mut session: Session, mut inbox: Inbox) {
-    loop {
-        // What the user asks for comes before waiting webhook runs.
-        let command = match inbox.try_recv() {
-            Ok(command) => command,
-            Err(TryRecvError::Disconnected) => break,
-            Err(TryRecvError::Empty) => {
-                let job = web.jobs.lock().unwrap().pop_front();
-                if let Some(job) = job {
-                    hook_run::execute(&session, &web.store, job, Context::from_env().isolated, &web.running).await;
-                    web.sessions_changed();
-                    continue;
-                }
-                tokio::select! {
-                    command = inbox.recv() => match command {
-                        Some(command) => command,
-                        None => break,
-                    },
-                    _ = web.jobs_ready.notified() => continue,
-                }
-            }
-        };
+    while let Some(command) = inbox.recv().await {
         run_command(&web, &mut session, command).await;
     }
 }
@@ -1210,29 +1339,8 @@ async fn worker(web: Arc<Web>, mut session: Session, mut inbox: Inbox) {
 /// Runs one thing the browser asked for.
 async fn run_command(web: &Arc<Web>, session: &mut Session, command: Command) {
     match command {
-        Command::Prompt(input) => {
-            if web.skills_dirty.swap(false, Ordering::SeqCst) {
-                session.refresh();
-            }
-            session.set_thinking(web.think_param());
-            tokio::select! {
-                result = session.prompt(input) => {
-                    if let Err(error) = result {
-                        web.push(json!({"type": "error", "text": error}));
-                    }
-                }
-                _ = web.cancel.notified() => {
-                    session.commit_stopped();
-                    web.cancel_approvals();
-                    web.push(json!({"type": "note", "text": "stopped"}));
-                }
-            }
-            if let Err(error) = web.save(session.history()) {
-                web.push(json!({"type": "error", "text": error}));
-            }
-            web.sessions_changed();
-        }
-        Command::Switch(id) => switch(web, session, id),
+        Command::Prompt(input) => prompt_once(web, session, input).await,
+        Command::Switch { id, agent } => switch(web, session, id, agent),
         Command::SetTools(tools) => {
             session.set_tools(tools.clone());
             let saved = {
@@ -1258,13 +1366,13 @@ async fn run_command(web: &Arc<Web>, session: &mut Session, command: Command) {
                 web.push(json!({"type": "error", "text": error}));
             }
         }
-        Command::Reload(config) => reload(web, session, &config).await,
+        Command::Reload(config) => reload(web, session, *config).await,
         Command::Update(version) => update(web, &version).await,
         Command::Delete(id) => {
             let current = web.inner.lock().unwrap().session_id.clone();
             match web.store.delete(&id) {
                 Ok(()) if current.as_deref() == Some(id.as_str()) => {
-                    switch(web, session, None)
+                    switch(web, session, None, None)
                 }
                 Ok(()) => {}
                 Err(error) => web.push(
@@ -1275,6 +1383,40 @@ async fn run_command(web: &Arc<Web>, session: &mut Session, command: Command) {
         }
     }
     web.set_busy(false);
+}
+
+/// Runs a prompt of the chat once a slot is free (webhook runs may hold them all but one).
+async fn prompt_once(web: &Arc<Web>, session: &mut Session, input: String) {
+    if web.setup_dirty.swap(false, Ordering::SeqCst) {
+        refresh(web, session);
+    }
+    session.set_thinking(web.think_param());
+    let wait = || web.push(json!({"type": "note", "text": "waiting for a free slot: other conversations are working"}));
+    let slot = tokio::select! {
+        slot = web.manager.slot(wait) => slot,
+        _ = web.cancel.notified() => None,
+    };
+    if slot.is_some() {
+        tokio::select! {
+            result = session.prompt(input) => {
+                if let Err(error) = result {
+                    web.push(json!({"type": "error", "text": error}));
+                }
+            }
+            _ = web.cancel.notified() => {
+                session.commit_stopped();
+                web.cancel_approvals();
+                web.push(json!({"type": "note", "text": "stopped"}));
+            }
+        }
+    } else {
+        web.push(json!({"type": "note", "text": "stopped"}));
+    }
+    drop(slot);
+    if let Err(error) = web.save(session.history()) {
+        web.push(json!({"type": "error", "text": error}));
+    }
+    web.sessions_changed();
 }
 
 /// `GET /api/version`: the running version, the newest release and whether this process can
@@ -1315,8 +1457,8 @@ async fn start_update(State(web): State<Arc<Web>>) -> Response {
         Ok(_) => return error(StatusCode::CONFLICT, "this is the newest version"),
         Err(e) => return error(StatusCode::BAD_GATEWAY, e),
     };
-    if !web.jobs.lock().unwrap().is_empty() {
-        return error(StatusCode::CONFLICT, "webhook runs are waiting; update when they are done");
+    if web.manager.busy() {
+        return error(StatusCode::CONFLICT, "webhook runs are waiting or working; update when they are done");
     }
     match queue(&web, Command::Update(latest)) {
         StatusCode::ACCEPTED => StatusCode::ACCEPTED.into_response(),
@@ -1324,12 +1466,12 @@ async fn start_update(State(web): State<Arc<Web>>) -> Response {
     }
 }
 
-/// Installs `version` and starts it in place of this process. The worker is idle while this
-/// runs, so nothing is lost, except webhook runs still waiting for it: those are not started
-/// again after a restart, so the update is refused while there are any.
+/// Installs `version` and starts it in place of this process. The chat is idle while this
+/// runs, so nothing is lost, except webhook runs still waiting or working: those are not
+/// started again after a restart, so the update is refused while there are any.
 async fn update(web: &Web, version: &str) {
-    if !web.jobs.lock().unwrap().is_empty() {
-        let text = "webhook runs are waiting; update when they are done";
+    if web.manager.busy() {
+        let text = "webhook runs are waiting or working; update when they are done";
         web.push(json!({"type": "error", "text": text}));
         return;
     }
@@ -1346,58 +1488,79 @@ async fn update(web: &Web, version: &str) {
     }
 }
 
+/// The shown session's agent, made again from the configuration and the profiles as they are
+/// now, e.g. so that its system prompt lists skills that were added or changed.
+fn refresh(web: &Arc<Web>, session: &mut Session) {
+    let agent = web.inner.lock().unwrap().choices.agent.clone();
+    match web.factory.setup(&agent) {
+        Ok(setup) => {
+            web.set_defaults(&setup);
+            session.reconfigure(setup);
+        }
+        Err(error) => web.push(json!({"type": "error", "text": error})),
+    }
+}
+
 /// Applies a changed configuration: JavaScript settings, model, tools, thinking levels.
-async fn reload(web: &Web, session: &mut Session, config: &Config) {
+async fn reload(web: &Arc<Web>, session: &mut Session, config: Config) {
     #[cfg(feature = "javascript")]
     if let Ok(settings) = config.javascript() {
         crate::tools::execute_javascript::configure(settings);
-    }
-    match config.model_unchecked() {
-        Ok(model) => session.reconfigure(
-            model,
-            config.context_window().ok().flatten(),
-            config.tools(),
-            config.disabled_skills(),
-        ),
-        Err(error) => return web.push(json!({"type": "error", "text": error})),
     }
     // The levels belong to the model, so the choice of the old one is dropped.
     let thinking = match config.ollama() {
         Some((url, key, model)) => Thinking::discover(&url, key.as_deref(), &model).await,
         None => None,
     };
+    web.factory.set_config(config);
+    refresh(web, session);
     let mut inner = web.inner.lock().unwrap();
     inner.thinking = thinking;
     inner.think = None;
-    inner.default_tools = config.tools();
-    inner.default_disabled_skills = config.disabled_skills();
     let event = web
         .thinking_event(&inner)
         .unwrap_or_else(|| json!({"type": "thinking", "levels": []}));
     let _ = web.live.send(event);
-    let _ = web.live.send(Web::tools_event(&inner));
-    let _ = web.live.send(Web::skills_event(&inner));
 }
 
-/// Makes `id` (or a fresh session) the one the agent continues and the pages show.
-fn switch(web: &Web, session: &mut Session, id: Option<String>) {
-    let Some(id) = id else {
-        session.set_history(Vec::new());
-        session.set_tools(None);
-        session.set_skills(None);
-        web.replace(None, Vec::new(), None, Choices::default());
-        return;
+/// Makes `id` (or a fresh session with `agent`) the one the agent continues and the pages
+/// show. A stored session whose agent is gone continues with the default one.
+fn switch(web: &Arc<Web>, session: &mut Session, id: Option<String>, agent: Option<String>) {
+    let stored = match &id {
+        Some(id) => match web.store.load(id) {
+            Ok(saved) => Some(saved),
+            Err(error) => return web.push(json!({"type": "error", "text": error})),
+        },
+        None => None,
     };
-    match web.store.load(&id) {
-        Ok(saved) => {
+    let wanted = match &stored {
+        Some(saved) => saved.choices.agent.clone(),
+        None => agent.unwrap_or_else(|| DEFAULT.to_owned()),
+    };
+    let (setup, agent) = match web.factory.setup(&wanted) {
+        Ok(setup) => (setup, wanted),
+        Err(error) if stored.is_none() => return web.push(json!({"type": "error", "text": error})),
+        Err(error) => match web.factory.setup(DEFAULT) {
+            Ok(setup) => {
+                web.push(json!({"type": "note", "text": format!("{error}; continuing with the default agent")}));
+                (setup, DEFAULT.to_owned())
+            }
+            Err(error) => return web.push(json!({"type": "error", "text": error})),
+        },
+    };
+    web.set_defaults(&setup);
+    *session = Session::from_setup(setup, web.clone());
+    match (id, stored) {
+        (Some(id), Some(saved)) => {
             let mut log = saved.log;
             settle(&mut log);
             session.set_history(saved.history);
             session.set_tools(saved.choices.tools.clone());
             session.set_skills(saved.choices.skills_disabled.clone());
-            web.replace(Some(id), log, saved.context, saved.choices);
+            let choices = Choices { agent, ..saved.choices };
+            web.replace(Some(id), log, saved.context, choices);
         }
-        Err(error) => web.push(json!({"type": "error", "text": error})),
+        _ => web.replace(None, Vec::new(), None, Choices::for_agent(&agent)),
     }
 }
 
@@ -1407,12 +1570,19 @@ pub async fn run(web: Arc<Web>, inbox: Inbox, session: Session, addr: &str) -> i
     let listener = TcpListener::bind(addr).await?;
     let port = listener.local_addr()?.port();
     println!("web UI: http://localhost:{port}");
-    tokio::spawn(worker(web.clone(), session, inbox));
+    spawn_tasks(&web, inbox, session);
     // Not a graceful shutdown: that would wait for the open event streams.
     tokio::select! {
         result = axum::serve(listener, router(web)) => result,
         _ = tokio::signal::ctrl_c() => Ok(()),
     }
+}
+
+/// Starts the tasks that run the chat's commands and the webhook runs.
+fn spawn_tasks(web: &Arc<Web>, inbox: Inbox, session: Session) {
+    tokio::spawn(worker(web.clone(), session, inbox));
+    let changed = web.clone();
+    tokio::spawn(web.manager.clone().dispatch(Arc::new(move || changed.sessions_changed())));
 }
 
 #[cfg(test)]
@@ -1425,12 +1595,55 @@ mod tests {
     use tokio::net::TcpStream;
 
     fn temp_store() -> Store {
-        use std::sync::atomic::AtomicUsize;
-        static N: AtomicUsize = AtomicUsize::new(0);
-        let n = N.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("agent_web_{}_{n}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("agent_web_{}_{}", std::process::id(), temp_store_n()));
         let _ = std::fs::remove_dir_all(&dir);
         Store::new(dir)
+    }
+
+    fn temp_store_n() -> usize {
+        use std::sync::atomic::AtomicUsize;
+        static N: AtomicUsize = AtomicUsize::new(0);
+        N.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// A directory for one test: its settings, connections, hooks and agent profiles.
+    fn test_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("agent_web_dir_{}_{}", std::process::id(), temp_store_n()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Writes the profile of an agent into a test directory.
+    fn write_agent(dir: &std::path::Path, name: &str, text: &str) {
+        let at = dir.join(agents::DIR).join(name);
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::write(at.join(agents::FILE), text).unwrap();
+    }
+
+    fn factory_in(dir: &std::path::Path, model: MockCompletionModel) -> Arc<Factory> {
+        let config = Config::load_from(&dir.join("config.json")).unwrap();
+        Factory::for_test(config, model.into(), dir.to_path_buf())
+    }
+
+    /// A web frontend whose agents all use `model`, with files in `dir`; nothing runs yet.
+    fn new_web(dir: &std::path::Path, model: MockCompletionModel) -> (Arc<Web>, Inbox) {
+        Web::new(factory_in(dir, model), temp_store(), None, dir.join("config.json")).unwrap()
+    }
+
+    /// A frontend nobody serves, for tests of its state.
+    fn bare_web() -> (Arc<Web>, Inbox) {
+        new_web(&test_dir(), MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new()))
+    }
+
+    /// Starts the chat's worker and the runs' dispatcher and serves the API.
+    async fn serve((web, inbox): (Arc<Web>, Inbox)) -> (Arc<Web>, SocketAddr) {
+        let session = Session::from_setup(web.factory.setup("default").unwrap(), web.clone());
+        spawn_tasks(&web, inbox, session);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(axum::serve(listener, router(web.clone())).into_future());
+        (web, addr)
     }
 
     fn turn(event: MockStreamEvent) -> Vec<MockStreamEvent> {
@@ -1443,13 +1656,7 @@ mod tests {
     }
 
     async fn start_with(model: MockCompletionModel) -> (Arc<Web>, SocketAddr) {
-        let (web, inbox) = Web::new(temp_store(), None, PathBuf::from("unused.json")).unwrap();
-        let session = Session::new(model.into(), "", web.clone());
-        tokio::spawn(worker(web.clone(), session, inbox));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(axum::serve(listener, router(web.clone())).into_future());
-        (web, addr)
+        serve(new_web(&test_dir(), model)).await
     }
 
     /// Sends one request and returns the raw response.
@@ -1486,7 +1693,7 @@ mod tests {
 
     #[test]
     fn adjacent_text_is_merged_in_the_log_only() {
-        let (web, _inbox) = Web::new(temp_store(), None, PathBuf::from("unused.json")).unwrap();
+        let (web, _inbox) = bare_web();
         let (_, mut live) = web.subscribe();
         web.emit(Event::Text("hel".into()));
         web.emit(Event::Text("lo".into()));
@@ -1502,7 +1709,7 @@ mod tests {
     /// Every update goes to the open pages; a page that connects later gets only the latest.
     #[test]
     fn only_the_latest_context_usage_is_replayed() {
-        let (web, _inbox) = Web::new(temp_store(), None, PathBuf::from("unused.json")).unwrap();
+        let (web, _inbox) = bare_web();
         let (_, mut live) = web.subscribe();
         let usage = |tokens| ContextUsage {
             tokens,
@@ -1526,7 +1733,7 @@ mod tests {
         );
         let (replayed, _) = web.subscribe();
         let types: Vec<&str> = replayed.iter().filter_map(|e| e["type"].as_str()).collect();
-        assert_eq!(types, ["session", "tools", "skills", "text", "context", "status"]);
+        assert_eq!(types, ["session", "tools", "skills", "agents", "text", "context", "status"]);
         assert_eq!(replayed[replayed.len() - 2], latest);
         // Without a window the page shows only the tokens.
         web.emit(Event::Context(ContextUsage {
@@ -1610,16 +1817,10 @@ mod tests {
         assert!(api.starts_with("HTTP/1.1 401"), "{api}");
     }
 
-    /// A server whose settings file is `path`; Anthropic with a key builds without network.
+    /// A server whose settings file is `path` (in a directory that exists).
     async fn start_with_config(path: PathBuf) -> (Arc<Web>, SocketAddr) {
-        let (web, inbox) = Web::new(temp_store(), None, path).unwrap();
         let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
-        let session = Session::new(model.into(), "", web.clone());
-        tokio::spawn(worker(web.clone(), session, inbox));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(axum::serve(listener, router(web.clone())).into_future());
-        (web, addr)
+        serve(new_web(path.parent().unwrap(), model)).await
     }
 
     #[tokio::test]
@@ -1738,36 +1939,31 @@ mod tests {
         assert!(!crate::tools::workdir().join(&dir).exists());
 
         // Work files don't touch the skill list; changes to skills do, and built-in ones are refused.
-        assert!(!web.skills_dirty.load(Ordering::SeqCst));
+        assert!(!web.setup_dirty.load(Ordering::SeqCst));
         let builtin = post("write", r#"{"root":"skills","path":"creating-skills/SKILL.md","content":"x"}"#.into()).await;
         assert!(builtin.starts_with("HTTP/1.1 403"), "{builtin}");
-        assert!(!web.skills_dirty.load(Ordering::SeqCst));
+        assert!(!web.setup_dirty.load(Ordering::SeqCst));
         let name = format!("zz-test-{}", std::process::id());
         let skill = post("write", format!(r#"{{"root":"skills","path":"{name}/SKILL.md","content":"x"}}"#)).await;
         assert!(skill.starts_with("HTTP/1.1 200"), "{skill}");
-        assert!(web.skills_dirty.load(Ordering::SeqCst));
+        assert!(web.setup_dirty.load(Ordering::SeqCst));
         post("delete", format!(r#"{{"root":"skills","path":"{name}"}}"#)).await;
+
+        // Agent profiles are files to edit like skills, and changing one rebuilds the agent too.
+        web.setup_dirty.store(false, Ordering::SeqCst);
+        let profile = format!(r#"{{"root":"agents","path":"{name}/AGENT.md","content":"x"}}"#);
+        assert!(post("write", profile).await.starts_with("HTTP/1.1 200"));
+        assert!(web.setup_dirty.load(Ordering::SeqCst));
+        let listed = post("list", r#"{"root":"agents","path":""}"#.into()).await;
+        assert!(listed.contains(&name), "{listed}");
+        post("delete", format!(r#"{{"root":"agents","path":"{name}"}}"#)).await;
+        assert!(!std::env::current_dir().unwrap().join(agents::DIR).join(&name).exists());
     }
 
     /// A server with a worker whose model answers with `turns`; its settings (and hooks) live
     /// in a fresh directory.
     async fn start_hooks(turns: Vec<Vec<MockStreamEvent>>) -> (Arc<Web>, SocketAddr) {
-        let dir = std::env::temp_dir().join(format!("agent_web_hooks_{}_{}", std::process::id(), temp_store_n()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (web, inbox) = Web::new(temp_store(), None, dir.join("config.json")).unwrap();
-        let model = MockCompletionModel::from_stream_turns(turns);
-        let session = Session::new(model.into(), "", web.clone());
-        tokio::spawn(worker(web.clone(), session, inbox));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(axum::serve(listener, router(web.clone())).into_future());
-        (web, addr)
-    }
-
-    fn temp_store_n() -> usize {
-        use std::sync::atomic::AtomicUsize;
-        static N: AtomicUsize = AtomicUsize::new(0);
-        N.fetch_add(1, Ordering::SeqCst)
+        start(turns).await
     }
 
     /// Creates a hook through the API and returns its token.
@@ -2043,16 +2239,13 @@ mod tests {
     #[tokio::test]
     async fn too_many_waiting_runs_are_refused() {
         // No worker: nothing is taken from the queue.
-        let dir = std::env::temp_dir().join(format!("agent_web_limit_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (web, _inbox) = Web::new(temp_store(), None, dir.join("config.json")).unwrap();
+        let (web, _inbox) = bare_web();
         let fields = Fields::parse(&json!({"name": "f", "template": "t"}), false).unwrap();
         let (hook, _) = web.hooks.lock().unwrap().upsert(fields, || "tok".into()).unwrap();
         for n in 1..=hooks::MAX_QUEUE {
             assert_eq!(enqueue(&web, hook.clone(), "p".into()).unwrap().1, n);
         }
         assert_eq!(enqueue(&web, hook, "p".into()).unwrap_err(), StatusCode::TOO_MANY_REQUESTS);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -2124,7 +2317,9 @@ mod tests {
             levels: vec!["off".into(), "low".into(), "xhigh".into()],
             default: "low".into(),
         };
-        let (web, _inbox) = Web::new(temp_store(), Some(thinking), PathBuf::from("unused.json")).unwrap();
+        let dir = test_dir();
+        let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+        let (web, _inbox) = Web::new(factory_in(&dir, model), temp_store(), Some(thinking), dir.join("config.json")).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(axum::serve(listener, router(web.clone())).into_future());
@@ -2417,6 +2612,226 @@ mod tests {
         }
         assert_eq!(web.store.list().len(), 1);
         let _ = std::fs::remove_dir_all(web.store.dir());
+    }
+
+    /// A webhook run that is still busy (its callback never answers) holds its slot, and the
+    /// chat answers meanwhile: the two are conversations of their own.
+    #[tokio::test]
+    async fn a_hook_run_does_not_block_the_chat() {
+        let callback = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/cb", callback.local_addr().unwrap());
+        let (accepted, connected) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            // Takes the callback's connection and never answers it.
+            let (stream, _) = callback.accept().await.unwrap();
+            let _ = accepted.send(());
+            std::future::pending::<()>().await;
+            drop(stream);
+        });
+        let (web, addr) = start(vec![
+            turn(MockStreamEvent::text("hook result")),
+            turn(MockStreamEvent::text("chat answer")),
+        ])
+        .await;
+        let fields = format!(r#"{{"create":true,"name":"slow","template":"go","callback_url":"{url}"}}"#);
+        let token = create_hook(&web, addr, &fields).await;
+        let id = session_of(&trigger(addr, "slow", &token, "{}").await);
+        tokio::time::timeout(Duration::from_secs(5), connected).await.unwrap().unwrap();
+        // The run has done its work and waits for the callback: it still works.
+        assert_eq!(web.manager.running(), [id.clone()]);
+
+        let sent = request(addr, "POST /api/prompt", Some(&web.token), r#"{"text":"hello"}"#).await;
+        assert!(sent.starts_with("HTTP/1.1 202"), "{sent}");
+        wait_for(&web, |e| e["type"] == "text" && e["text"] == "chat answer").await;
+        wait_for(&web, |e| e["type"] == "status" && e["busy"] == false).await;
+        assert_eq!(web.manager.running(), [id.clone()], "the run was not waited for");
+        // The listing tells the page which sessions work, and the run can be looked at while it does.
+        let listed = request(addr, "GET /api/sessions", Some(&web.token), "").await;
+        assert!(listed.contains(&format!(r#""running":["{id}"]"#)), "{listed}");
+        let seen = request(addr, "POST /api/session/view", Some(&web.token), &format!(r#"{{"id":"{id}"}}"#)).await;
+        assert!(seen.contains(r#""running":true"#) && seen.contains("hook result"), "{seen}");
+    }
+
+    /// Profiles of a project directory: a household agent with its own tools and instructions.
+    const HAUSHALT: &str = "---\nname: haushalt\ndescription: Household helper\ntools: [use_skill, execute]\n---\nHAUSHALT-RULES: be brief.";
+
+    fn tools_of(request: &rig_core::completion::CompletionRequest) -> Vec<String> {
+        request.tools.iter().map(|t| t.name.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_new_chat_picks_an_agent_and_the_session_remembers_it() {
+        let dir = test_dir();
+        write_agent(&dir, "haushalt", HAUSHALT);
+        let model = MockCompletionModel::from_stream_turns([
+            turn(MockStreamEvent::text("one")),
+            turn(MockStreamEvent::text("two")),
+            turn(MockStreamEvent::text("three")),
+        ]);
+        let recorded = model.clone();
+        let (web, addr) = serve(new_web(&dir, model)).await;
+        let token = Some(web.token.as_str());
+        let current = |web: &Web| web.inner.lock().unwrap().choices.agent.clone();
+        assert_eq!(current(&web), "default");
+        let (events, _) = web.subscribe();
+        let menu = events.iter().find(|e| e["type"] == "agents").unwrap();
+        let names: Vec<_> = menu["available"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap()).collect();
+        assert_eq!((names, &menu["current"]), (vec!["default", "haushalt"], &json!("default")));
+
+        // An agent that doesn't exist can't be picked.
+        let bad = request(addr, "POST /api/session", token, r#"{"agent":"nope"}"#).await;
+        assert!(bad.starts_with("HTTP/1.1 400"), "{bad}");
+        let ok = request(addr, "POST /api/session", token, r#"{"agent":"haushalt"}"#).await;
+        assert!(ok.starts_with("HTTP/1.1 202"), "{ok}");
+        wait_for(&web, |e| e["type"] == "status" && e["busy"] == false).await;
+        assert_eq!(current(&web), "haushalt");
+        // Its tools and instructions are what the model sees.
+        request(addr, "POST /api/prompt", token, r#"{"text":"hi"}"#).await;
+        wait_for(&web, |e| e["type"] == "text" && e["text"] == "one").await;
+        wait_for(&web, |e| e["type"] == "status" && e["busy"] == false).await;
+        let first = &recorded.requests()[0];
+        assert_eq!(tools_of(first), ["execute", "use_skill"]);
+        assert!(format!("{:?}", first.chat_history).contains("HAUSHALT-RULES"), "{:?}", first.chat_history);
+        let id = web.inner.lock().unwrap().session_id.clone().unwrap();
+        assert_eq!(web.store.load(&id).unwrap().choices.agent, "haushalt");
+        assert_eq!(web.store.list()[0]["agent"], "haushalt");
+
+        // A new chat without a choice talks to the default agent, which has all tools.
+        request(addr, "POST /api/session", token, "{}").await;
+        wait_for(&web, |e| e["type"] == "status" && e["busy"] == false).await;
+        assert_eq!(current(&web), "default");
+        request(addr, "POST /api/prompt", token, r#"{"text":"hi"}"#).await;
+        wait_for(&web, |e| e["type"] == "text" && e["text"] == "two").await;
+        wait_for(&web, |e| e["type"] == "status" && e["busy"] == false).await;
+        let second = &recorded.requests()[1];
+        assert!(tools_of(second).contains(&"execute".to_owned()));
+        assert!(!format!("{:?}", second.chat_history).contains("HAUSHALT-RULES"));
+
+        // Opening the first chat again brings its agent back.
+        request(addr, "POST /api/session", token, &format!(r#"{{"id":"{id}"}}"#)).await;
+        wait_for(&web, |e| e["type"] == "text" && e["text"] == "one").await;
+        wait_for(&web, |e| e["type"] == "status" && e["busy"] == false).await;
+        assert_eq!(current(&web), "haushalt");
+        request(addr, "POST /api/prompt", token, r#"{"text":"again"}"#).await;
+        wait_for(&web, |e| e["type"] == "text" && e["text"] == "three").await;
+        wait_for(&web, |e| e["type"] == "status" && e["busy"] == false).await;
+        assert_eq!(tools_of(&recorded.requests()[2]), ["execute", "use_skill"]);
+    }
+
+    /// A session stored before agents existed has no agent; one whose agent was deleted since
+    /// continues with the default one.
+    #[tokio::test]
+    async fn old_sessions_and_sessions_of_deleted_agents_use_the_default() {
+        let (web, addr) = start(vec![turn(MockStreamEvent::text("hi"))]).await;
+        let token = Some(web.token.as_str());
+        let old = web.store.new_id();
+        web.store.save(&old, &[], &[json!({"type": "user", "text": "old"})], None, &Choices::default(), None).unwrap();
+        let path = web.store.dir().join(format!("{old}.json"));
+        let mut file: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        file.as_object_mut().unwrap().remove("agent");
+        std::fs::write(&path, file.to_string()).unwrap();
+        let gone = web.store.new_id();
+        web.store.save(&gone, &[], &[json!({"type": "user", "text": "gone"})], None, &Choices::for_agent("deleted"), None).unwrap();
+
+        request(addr, "POST /api/session", token, &format!(r#"{{"id":"{old}"}}"#)).await;
+        wait_for(&web, |e| e["text"] == "old").await;
+        assert_eq!(web.inner.lock().unwrap().choices.agent, "default");
+        wait_for(&web, |e| e["type"] == "status" && e["busy"] == false).await;
+        request(addr, "POST /api/session", token, &format!(r#"{{"id":"{gone}"}}"#)).await;
+        wait_for(&web, |e| e["text"] == "gone").await;
+        assert_eq!(web.inner.lock().unwrap().choices.agent, "default");
+    }
+
+    /// A hook with an agent works as that agent: its instructions, and only the tools both allow.
+    #[tokio::test]
+    async fn a_hook_with_an_agent_is_narrowed_by_it() {
+        let dir = test_dir();
+        write_agent(&dir, "haushalt", HAUSHALT);
+        let model = MockCompletionModel::from_stream_turns([turn(MockStreamEvent::text("done"))]);
+        let recorded = model.clone();
+        let (web, addr) = serve(new_web(&dir, model)).await;
+        let token = Some(web.token.as_str());
+        let unknown = request(addr, "POST /api/hooks/save", token, r#"{"create":true,"name":"h","template":"t","agent":"nope"}"#).await;
+        assert!(unknown.starts_with("HTTP/1.1 400") && unknown.contains("nope"), "{unknown}");
+        let fields = r#"{"create":true,"name":"h","template":"go","agent":"haushalt","tools":["use_skill","agent"]}"#;
+        let secret = create_hook(&web, addr, fields).await;
+        let listed = request(addr, "GET /api/hooks", token, "").await;
+        assert!(listed.contains(r#""agent":"haushalt""#) && listed.contains(r#""agents":["default","haushalt"]"#), "{listed}");
+
+        let saved = finished(&web, &session_of(&trigger(addr, "h", &secret, "{}").await)).await;
+        assert_eq!(saved.choices.agent, "haushalt");
+        let request = &recorded.requests()[0];
+        // The hook asked for use_skill and agent, the agent has use_skill and execute.
+        assert_eq!(tools_of(request), ["use_skill"]);
+        let seen = format!("{:?}", request.chat_history);
+        assert!(seen.contains("HAUSHALT-RULES") && seen.contains("started by the webhook"), "{seen}");
+        assert_eq!(saved.choices.tools, Some(vec!["use_skill".to_owned()]));
+    }
+
+    #[tokio::test]
+    async fn connections_are_managed_through_the_api_and_keys_never_come_back() {
+        let dir = test_dir();
+        write_agent(&dir, "uses-local", "---\nname: uses-local\ndescription: d\nllm: local/llama3\n---\n");
+        let (web, addr) = serve(new_web(&dir, MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new()))).await;
+        let token = Some(web.token.as_str());
+        let save = |body: &'static str| async move { request(addr, "POST /api/connections/save", token, body).await };
+        let wait_idle = || wait_for(&web, |e| e["type"] == "status" && e["busy"] == false);
+
+        assert!(request(addr, "GET /api/connections", None, "").await.starts_with("HTTP/1.1 401"));
+        let empty = request(addr, "GET /api/connections", token, "").await;
+        assert!(empty.contains(r#""connections":[]"#) && empty.contains(r#""kinds":["openai","anthropic","ollama"]"#), "{empty}");
+        for bad in [
+            r#"{"create":true,"name":"default","kind":"openai"}"#,
+            r#"{"create":true,"name":"x","kind":"gemini"}"#,
+            r#"{"create":true,"name":"x","kind":"openai","base_url":"nope"}"#,
+        ] {
+            assert!(save(bad).await.starts_with("HTTP/1.1 400"), "{bad}");
+        }
+        let created = save(r#"{"create":true,"name":"openai","kind":"openai","api_key":"sk-secret"}"#).await;
+        assert!(created.starts_with("HTTP/1.1 200") && !created.contains("sk-secret"), "{created}");
+        assert!(created.contains(r#""key_set":true"#), "{created}");
+        wait_idle().await;
+        let file = std::fs::read_to_string(dir.join("connections.json")).unwrap();
+        assert!(file.contains("sk-secret"), "{file}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(dir.join("connections.json")).unwrap().permissions().mode() & 0o077, 0);
+        }
+        let listed = request(addr, "GET /api/connections", token, "").await;
+        assert!(listed.contains(r#""name":"openai""#) && !listed.contains("sk-secret"), "{listed}");
+        assert!(web.factory.config().connection("openai").is_ok()); // applied to the agents
+
+        // Names are unique; editing keeps the key unless a new one is sent.
+        assert!(save(r#"{"create":true,"name":"openai","kind":"openai"}"#).await.starts_with("HTTP/1.1 409"));
+        assert!(save(r#"{"name":"nope","kind":"openai"}"#).await.starts_with("HTTP/1.1 404"));
+        assert!(save(r#"{"name":"openai","kind":"openai","base_url":"https://x.test/v1"}"#).await.starts_with("HTTP/1.1 200"));
+        wait_idle().await;
+        let file = std::fs::read_to_string(dir.join("connections.json")).unwrap();
+        assert!(file.contains("sk-secret") && file.contains("https://x.test/v1"), "{file}");
+
+        // A connection an agent uses can't be deleted; others can.
+        assert!(save(r#"{"create":true,"name":"local","kind":"ollama"}"#).await.starts_with("HTTP/1.1 200"));
+        wait_idle().await;
+        let used = request(addr, "POST /api/connections/delete", token, r#"{"name":"local"}"#).await;
+        assert!(used.starts_with("HTTP/1.1 409") && used.contains("uses-local"), "{used}");
+        let gone = request(addr, "POST /api/connections/delete", token, r#"{"name":"openai"}"#).await;
+        assert!(gone.starts_with("HTTP/1.1 200"), "{gone}");
+        wait_idle().await;
+        assert!(request(addr, "POST /api/connections/delete", token, r#"{"name":"openai"}"#).await.starts_with("HTTP/1.1 404"));
+        assert!(web.factory.config().connection("openai").is_err());
+    }
+
+    #[tokio::test]
+    async fn the_agent_list_has_no_instructions_and_names_broken_profiles() {
+        let dir = test_dir();
+        write_agent(&dir, "haushalt", HAUSHALT);
+        write_agent(&dir, "broken", "---\nname: broken\n---\n");
+        let (web, addr) = serve(new_web(&dir, MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new()))).await;
+        let listed = request(addr, "GET /api/agents", Some(&web.token), "").await;
+        assert!(listed.contains(r#""name":"haushalt""#) && !listed.contains("HAUSHALT-RULES"), "{listed}");
+        assert!(listed.contains("broken") && listed.contains("description"), "{listed}");
+        assert!(request(addr, "GET /api/agents", None, "").await.starts_with("HTTP/1.1 401"));
     }
 
     #[tokio::test]
