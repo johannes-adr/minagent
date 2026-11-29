@@ -1,0 +1,140 @@
+# Agents, connections and voice (`/talk`): plan
+
+Status: planned. Phases are implemented in order; each ends green (`cargo test`, `npm run build` in `web/`).
+
+Goal: several agents with their own instructions, tools, skills and models; one of them can be spoken to from a Raspberry Pi with a screen (Chromium kiosk) as an Alexa replacement. minagent runs on a server, not on the Pi. Wake word runs locally in the browser; STT, LLM and TTS run at a provider (OpenAI first), behind interfaces so that others can be added.
+
+## Phase 1: connections, agent profiles, parallel sessions
+
+### Connections
+
+A connection is access to a provider: kind, base URL, key. Stored in `connections.json` next to `config.json` (`write_private`, mode 0600), edited on the settings page; keys are never sent back to the page (like `secret` settings today).
+
+```json
+{"connections": {
+  "openai": {"kind": "openai", "base_url": null, "api_key": "sk-…"},
+  "local":  {"kind": "ollama", "base_url": "http://gpu:11434"}
+}}
+```
+
+- Kinds: `openai`, `anthropic`, `ollama` (the backends `config.rs` has today). `openai` also means "OpenAI-compatible" with a `base_url`.
+- The existing `LLM_BACKEND`/`LLM_MODEL`/`*_API_KEY` settings form the implicit connection `default`, so existing setups keep working unchanged.
+- A model reference is `<connection>/<model>`, e.g. `openai/gpt-5.5-mini`; `default` alone means the configured backend and model.
+- `Config::model()` becomes `model_for(&ModelRef)`.
+
+### Agent profiles
+
+`agents/<name>/AGENT.md`, frontmatter plus instructions, loaded like skills (`tools/skills/mod.rs` is the model; reuse its frontmatter parser). Fields follow Claude Code's subagent format where they overlap:
+
+```yaml
+---
+name: haushalt                # [a-z0-9-_], = directory name
+description: Voice assistant for shopping lists, calendar, lights
+llm: openai/gpt-5.5-mini      # optional, default: default
+tools: [execute_javascript, use_skill, ask_user]   # optional, default: all
+skills: [paperless]           # optional allowlist, default: the configured ones
+hosts: [paperless.local]      # optional execute_javascript hosts
+writes: approve               # deny | approve | allow, as for hooks
+# voice settings, used from phase 2 on:
+stt: openai/gpt-4o-mini-transcribe
+tts: openai/gpt-4o-mini-tts
+voice: alloy
+language: de
+---
+You are the household assistant. …
+```
+
+- System prompt = base preamble + global `AGENTS.md` + the body of `AGENT.md` + date.
+- An implicit agent `default` (no file) is what the app does today.
+- The files page can edit `agents/` (like `skills/`).
+- Invalid profiles produce warnings like skills do, they don't stop the program.
+
+### Scoping
+
+- **Chat:** a new chat picks an agent (header menu); the session JSON stores `agent`. Old sessions have none and get `default`.
+- **Hooks:** a hook gets optional `agent`. Its `tools`, `skills`, `hosts` narrow the agent's (intersection); without `agent` it behaves as today.
+- **Subagents:** the `agent` tool gets an optional `agent` parameter; the system prompt lists the names and descriptions of the agents (like skills). Subagents still can't nest.
+
+### Parallel sessions
+
+Today one worker (`frontend/web.rs` `worker`) runs chat prompts and webhook runs one after another. Replace it with a session manager: one task per active conversation, a limit (`AGENT_MAX_PARALLEL`, default 4), the web chat and each talk device as their own conversations, hook runs in their own queue. Approvals and questions are already addressed by id; keep it that way.
+
+## Phase 2: voice providers and `/api/talk`
+
+### Interfaces (`src/voice/`)
+
+All streaming. Internal audio: PCM16 mono little-endian; the sample rate travels with the data; adapters resample.
+
+```rust
+#[async_trait]
+pub trait SpeechToText: Send + Sync {
+    async fn open(&self, opts: SttOptions) -> Result<Box<dyn SttStream>, String>;
+}
+#[async_trait]
+pub trait SttStream: Send {
+    async fn push(&mut self, pcm: &[i16]) -> Result<(), String>;
+    /// End of the utterance (client VAD or a stop): the final transcript follows.
+    async fn finish(&mut self) -> Result<(), String>;
+    async fn next(&mut self) -> Option<SttEvent>; // Partial(String) | Final(String) | Error(String)
+}
+#[async_trait]
+pub trait TextToSpeech: Send + Sync {
+    async fn speak(&self, text: &str, opts: &TtsOptions) -> Result<BoxStream<'static, Result<Pcm, String>>, String>;
+}
+```
+
+- Implementation 1: **OpenAI-compatible** (`openai` connections): STT via `/v1/audio/transcriptions`, TTS via `/v1/audio/speech` with `response_format: pcm`, streamed body. This also covers local servers such as Speaches or LocalAI.
+- STT without input streaming: a `Buffered` adapter collects `push` and transcribes on `finish`. Streaming STT (OpenAI realtime transcription over WebSocket) is a second implementation of the same trait and can come later; the pipeline doesn't change.
+- New providers (ElevenLabs, Deepgram, …) are one file each implementing a trait plus a connection kind.
+
+### Pipeline
+
+```
+browser ──PCM──▶ SttStream ──Final──▶ Session::prompt (agent) ──Text deltas──▶ SentenceSplitter
+                                                                                   │ sentence
+browser ◀──PCM── ordered TTS queue (sentence n+1 synthesized while n plays) ◀──────┘
+```
+
+- `SentenceSplitter`: cuts at `.`, `!`, `?`, `:` and new lines (not inside numbers like `3.5` or abbreviations like `z. B.`), the first chunk also at a comma after ~40 characters, to start speaking early. Markdown is removed before TTS (lists, `**`, code, links → their text).
+- Text the agent writes before a tool call is spoken right away.
+- Cancel (barge-in or stop button): stop the prompt (`commit_stopped`), drop queued TTS, tell the client to flush playback.
+- In voice mode the system prompt gets a note: answer briefly, plain sentences, no markdown, no tables, numbers and dates as they are spoken.
+- A voice conversation continues for `AGENT_TALK_IDLE_MINUTES` (default 5) after the last answer; then the next utterance starts a new session. Talk sessions are saved like chats (title `talk: <device>`).
+
+### `/api/talk` WebSocket
+
+Authenticated by a **device token** (not the admin password): created on the web UI (new page "Devices"), bound to one agent, stored as a hash like hook tokens, shown once. The kiosk sends it in the first message, not in the URL. A device token gives access to `/api/talk` only.
+
+Client → server (JSON text frames; audio as binary frames, PCM16 mono 16 kHz):
+- `{"type":"hello","token":"…","sample_rate":16000}`
+- `{"type":"start"}` utterance begins (after wake word or push-to-talk), followed by binary audio frames
+- `{"type":"end"}` client VAD detected the end of speech
+- `{"type":"cancel"}` barge-in / stop
+- `{"type":"answer","id":"…","text":"…"}` / `{"type":"approve","id":"…","allow":true}`
+
+Server → client:
+- `{"type":"ready","agent":"haushalt","tts_sample_rate":24000}`
+- `{"type":"transcript","text":"…","final":bool}`
+- `{"type":"text","text":"…"}` answer delta (for the screen)
+- `{"type":"tool","…"}` tool card events as the chat sends them
+- `{"type":"question","id":"…","text":"…"}` `ask_user`: the client speaks it and listens again without wake word
+- `{"type":"approval","id":"…",…}` shown as a touch dialog
+- `{"type":"audio_start","seq":n}`, binary PCM frames, `{"type":"audio_end","seq":n}`
+- `{"type":"done"}` answer finished (client may listen briefly for a follow-up), `{"type":"error","text":"…"}`
+
+## Phase 3: `/talk` page
+
+Svelte page in `web/` at `/talk`, full screen, touch friendly, works without admin login (device token pairing: enter the token once, kept in `localStorage`).
+
+- States: idle (clock), listening, thinking, speaking; transcript and answer text; touch dialogs for approvals and questions; a big push-to-talk button.
+- Wake word: openWakeWord ONNX models via `onnxruntime-web` (WASM), pretrained English model (`hey_jarvis`, selectable in settings of the page). Model and WASM files are bundled into `web/dist` (no CDN) so the binary works offline.
+- VAD: Silero VAD (`@ricky0123/vad-web` or the same onnxruntime) ends the utterance.
+- `getUserMedia({audio: {echoCancellation: true, noiseSuppression: true, autoGainControl: true}})`; a USB conference speakerphone with hardware echo cancellation is recommended.
+- Playback: AudioWorklet that queues PCM chunks gaplessly; wake word or a touch during playback sends `cancel` and flushes.
+
+Pi setup (documented in `docs/talk.md`): Raspberry Pi 5, Chromium
+`--kiosk --use-fake-ui-for-media-stream --autoplay-policy=no-user-gesture-required`, and since minagent is not on the Pi, a secure context: HTTPS via a reverse proxy, or in the LAN `--unsafely-treat-insecure-origin-as-secure=http://<server>:8080`.
+
+## Later
+
+- Realtime speech-to-speech mode: [realtime.md](realtime.md).
