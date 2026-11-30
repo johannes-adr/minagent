@@ -1084,7 +1084,7 @@ mod tests {
     }
 
     /// The window comes from rig's model catalog; models it lists without one (most
-    /// Ollama models) have none until `AGENT_CONTEXT_WINDOW` sets it.
+    /// Ollama models) have none until `context_window` sets it.
     #[test]
     fn context_window_comes_from_the_model_catalog() {
         use rig_core::providers::anthropic::{self, AnthropicConfig};

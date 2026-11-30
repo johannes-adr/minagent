@@ -2,7 +2,7 @@
 //! function of a skill module to be called later, once or repeatedly. The harness knows
 //! nothing about what it is for: timers, alarms and reminders are skill code on top.
 //!
-//! One JSON file per job lives in `schedules/` next to the settings file, so that jobs
+//! One JSON file per job lives in `schedules/` in the data directory, so that jobs
 //! survive a restart. The loop in [`Schedules::run`] sleeps until the next job is due and
 //! hands it to a [`Fire`] function; a job that was due while the program was off fires at
 //! startup, told how late it is. A job stores the [`Rights`] of the call that created it and
@@ -15,12 +15,12 @@ use jiff::civil::{DateTime, Time, Weekday};
 use jiff::tz::TimeZone;
 use jiff::Timestamp;
 use rig_core::serde_json::{self, Value, json};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
 
-/// The directory next to the settings file.
+/// The directory in the data directory.
 pub const DIR: &str = "schedules";
 /// More jobs are refused, so that a script in a loop can't fill the disk.
 pub const MAX_JOBS: usize = 200;
@@ -31,11 +31,6 @@ const MAX_AHEAD_SECS: i64 = 366 * 24 * 3600;
 /// The loop looks at the clock at least this often, so that a clock that jumps (the machine
 /// slept, the time was set) does not make a job late by more than this.
 const MAX_SLEEP: Duration = Duration::from_secs(30);
-
-/// The schedules directory next to the settings file.
-pub fn path_for(config: &Path) -> PathBuf {
-    config.with_file_name(DIR)
-}
 
 /// How a job repeats. The time of day stays that of its first due time, in the time zone.
 #[derive(Clone, Debug, PartialEq)]

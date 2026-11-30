@@ -14,17 +14,18 @@
   let secretName = $state("");
   let secretValue = $state("");
 
+  // Connections come first: every agent's `llm` names one.
   const GROUPS = [
-    ["Model", (n) => n.startsWith("LLM_") || n === "AGENT_CONTEXT_WINDOW" || n === "AGENT_MAX_PARALLEL"],
-    ["Providers", (n) => /^(OPENAI|ANTHROPIC|OLLAMA)_/.test(n)],
-    ["Tools and skills", (n) => n === "AGENT_TOOLS" || n === "AGENT_DISABLED_SKILLS"],
-    ["execute_javascript", (n) => n.startsWith("AGENT_JS_")],
+    ["Connections", () => false],
+    ["General", (n) => ["context_window", "max_parallel", "timezone"].includes(n)],
+    ["Voice devices", (n) => n.startsWith("talk.")],
+    ["execute_javascript", (n) => n.startsWith("javascript.")],
     ["Secrets", (n) => n.startsWith("AGENT_SECRET_")],
   ];
 
   const groups = $derived(
     config
-      ? GROUPS.map(([title, test]) => [title, config.entries.filter((e) => test(e.name))]).filter(([, e]) => e.length)
+      ? GROUPS.map(([title, test]) => [title, config.entries.filter((e) => test(e.name))]).filter(([title, e]) => e.length || title === "Connections")
       : [],
   );
   const changed = $derived(Object.keys(draft).length > 0);
@@ -60,7 +61,7 @@
     if (!name || !secretValue.trim()) return;
     edit("AGENT_SECRET_" + name, secretValue.trim());
     // Shown in the list right away; it is only saved with the rest.
-    config.entries.push({ name: "AGENT_SECRET_" + name, doc: "execute_javascript secret as `<host> <Authorization header value>`", kind: "secret-host", custom: true, source: "default", set: false, value: "", hint: null });
+    config.entries.push({ name: "AGENT_SECRET_" + name, env: "AGENT_SECRET_" + name, doc: "execute_javascript secret as `<host> <Authorization header value>`", kind: "secret-host", custom: true, source: "default", set: false, value: "", hint: null });
     secretName = ""; secretValue = "";
   }
   function deleteSecret(entry) {
@@ -88,20 +89,24 @@
       {#each config.problems as problem}<div class="warn">{problem}</div>{/each}
     {/if}
     <p class="intro">
-      Saved to <code>{config?.path}</code> and applied to the next message. Values from the file win over
-      the environment and <code>.env</code>. Tools chosen for a single chat (in the chat header) override the default here.
+      Settings are saved to <code>{config?.path}</code> and applied to the next message; secrets (keys, tokens) go to
+      <code>{config?.env_path}</code>. An environment variable overrides a setting, and then it can only be changed there.
+      The model, tools and skills of an agent are in its profile (<code>agents/&lt;name&gt;/AGENT.md</code>, see Files).
     </p>
+    {#if config?.obsolete?.length}
+      <div class="warn">Not read any more: {config.obsolete.join(", ")}. See the README on migrating.</div>
+    {/if}
 
     {#each groups as [title, entries] (title)}
       <section>
-        <h2>{title}</h2>
+        {#if title !== "Connections"}<h2>{title}</h2>{/if}
         {#each entries as entry (entry.name)}
           <SettingField
-            {entry} value={shown(entry)} tools={config.tools} skills={config.skills}
+            {entry} value={shown(entry)}
             onchange={(v) => edit(entry.name, v)} onreset={() => reset(entry.name)} ondelete={() => deleteSecret(entry)}
           />
         {/each}
-        {#if title === "Providers"}
+        {#if title === "Connections"}
           <ConnectionsSection />
         {/if}
         {#if title === "Secrets"}

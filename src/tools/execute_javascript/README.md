@@ -74,7 +74,7 @@ web UI (`host::connect`), where the voice devices live.
 ```js
 const id = schedule.call({
   in: 600,                    // seconds from now, or:
-  at: "2026-12-01T07:00",     // local time (AGENT_TIMEZONE), or an ISO time with offset, or "07:00" (next time the clock shows it)
+  at: "2026-12-01T07:00",     // local time (the `timezone` setting), or an ISO time with offset, or "07:00" (next time the clock shows it)
   repeat: "weekly:mo,fr",     // optional with `at`: "daily", "weekdays", "weekly:mo,fr" (mo di mi do fr sa so or mo tu we th fr sa su)
   module: "skill:timers-alarms/scripts/timers.js", fn: "ring",
   args: { label: "Nudeln" }, // JSON only
@@ -114,11 +114,11 @@ device.list();       // [{ id, html, alarm, module, on }]
 
 ## How a call runs
 
-1. **Approval** (`mod.rs`): `schedule` and `device` are not part of it. If every host in `hosts` is listed in `AGENT_JS_ALLOWED_HOSTS`
+1. **Approval** (`mod.rs`): `schedule` and `device` are not part of it. If every host in `hosts` is listed in `javascript.allowed_hosts`
    (or `hosts` is empty) and the call is read-only, it runs without asking. A call is
    read-only unless it says `writes: true`: `fetch` then throws for every method but
    GET/HEAD/OPTIONS. A call with `writes: true` needs approval as a whole (one approval, also
-   for hosts that are not allowed), unless `AGENT_JS_ALLOW_WRITES=1` and all hosts are
+   for hosts that are not allowed), unless `javascript.allow_writes` is set and all hosts are
    allowed. The user sees the hosts and the full code. A webhook run has its own rules
    (`frontend/hook_run.rs`): its own hosts and writes mode replace the configured ones
    (`instance_approval`), it can park a writing call until the user decides, and then run
@@ -160,14 +160,25 @@ device.list();       // [{ id, html, alarm, module, on }]
   - Each `fetch` gets only the time that remains.
   - Console output is capped at 1 MiB per stream.
 
-## Configuration (`.env`)
+## Configuration
+
+Secrets are in `.env`, the rest in `settings.json` (or the settings page; each setting can also be set by an environment variable, which wins):
 
 ```sh
-AGENT_JS_ALLOWED_HOSTS=api.github.com,example.com   # calls to these hosts run without asking
-AGENT_JS_ALLOW_WRITES=1                             # ...and calls with writes: true (POST/PUT/PATCH/DELETE) there run without asking too
-AGENT_SECRET_GITHUB=api.github.com Bearer ghp_xxx   # used as fetch(url, { secret: "GITHUB" })
-AGENT_TIMEZONE=Europe/Berlin                        # zone of the local times given to schedule.call (default: the system's)
+AGENT_SECRET_GITHUB=api.github.com Bearer ghp_xxx   # .env: used as fetch(url, { secret: "GITHUB" })
 ```
+
+```json
+{
+  "timezone": "Europe/Berlin",
+  "javascript": {
+    "allowed_hosts": ["api.github.com", "example.com"],
+    "allow_writes": false
+  }
+}
+```
+
+`timezone` is the zone of the local times given to `schedule.call` (default: the system's, override `AGENT_TIMEZONE`). Calls to `allowed_hosts` run without asking (override `AGENT_JS_ALLOWED_HOSTS`, comma separated); `allow_writes` lets calls with `writes: true` (POST/PUT/PATCH/DELETE) there run without asking too (`AGENT_JS_ALLOW_WRITES=1`).
 
 ## Adding a host function
 

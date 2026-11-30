@@ -1,0 +1,28 @@
+{
+  "connections": {
+    "gemini": {
+      "key": "GEMINI_API_KEY",
+      "kind": "gemini"
+    },
+    "local": {
+      "base_url": "http://host:11434",
+      "kind": "ollama"
+    },
+    "openai": {
+      "key": "OPENAI_API_KEY",
+      "kind": "openai"
+    }
+  },
+  "context_window": null,
+  "javascript": {
+    "allow_writes": false,
+    "allowed_hosts": [
+      "paperless.local"
+    ]
+  },
+  "max_parallel": 4,
+  "talk": {
+    "idle_minutes": 10
+  },
+  "timezone": "Europe/Berlin"
+}

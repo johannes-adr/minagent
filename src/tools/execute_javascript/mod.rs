@@ -38,10 +38,10 @@ pub struct Secret {
 /// What the configuration gives the tool.
 #[derive(Clone, Default)]
 pub struct Settings {
-    /// Hosts whose calls run without asking (`AGENT_JS_ALLOWED_HOSTS`), lowercase.
+    /// Hosts whose calls run without asking (`javascript.allowed_hosts`), lowercase.
     pub allowed_hosts: Vec<String>,
     /// Whether calls with `writes: true` to allowed hosts run without asking
-    /// (`AGENT_JS_ALLOW_WRITES`). Otherwise such a call needs the user's approval.
+    /// (`javascript.allow_writes`). Otherwise such a call needs the user's approval.
     pub allow_writes: bool,
     /// For an agent's chat (its own settings, with the user at the keyboard): a call with
     /// `writes: true` is approved by the user instead of being refused, which is what a
@@ -103,7 +103,7 @@ fn normalize(hosts: Option<&[String]>) -> Vec<String> {
 
 /// Calls that only contact allowed hosts (or none) run without asking; the rest needs
 /// approval. Requests that change data (anything but GET/HEAD/OPTIONS) only work in a call
-/// with `writes: true`, which needs approval as a whole unless `AGENT_JS_ALLOW_WRITES` is set
+/// with `writes: true`, which needs approval as a whole unless `javascript.allow_writes` is set
 /// and all its hosts are allowed. The container is irrelevant: the script's capabilities are
 /// what is checked.
 impl ToolPolicy for ExecuteJavascript {
@@ -162,7 +162,7 @@ Print results with `console.log`; thrown errors are returned as output."
     }
 
     /// A run with settings of its own (a webhook's hosts and write mode) is approved by
-    /// those, not by the configured ones: a configured `AGENT_JS_ALLOW_WRITES` must not let
+    /// those, not by the configured ones: a configured `javascript.allow_writes` must not let
     /// a webhook's writing call skip the webhook's decision.
     fn instance_approval(&self) -> crate::harness::Approver<ExecuteJavascriptParameters> {
         let own = self.own_settings.clone();

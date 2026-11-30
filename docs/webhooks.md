@@ -1,6 +1,6 @@
 # Webhooks
 
-The ⚡ button manages webhooks: an outside service starts the agent with `POST /hooks/<name>`. A hook has its own token (shown once when it is created or renewed; only a hash is stored in `hooks.json`, next to `config.json`, mode 0600, git-ignored), a prompt template, the tools, skills and hosts its runs may use, an optional callback URL and a time limit. The token goes in `Authorization: Bearer <token>`, `X-Hook-Token` or `?token=`; it is valid only for that hook, and the page's token is not needed (and does not work there).
+The ⚡ button manages webhooks: an outside service starts the agent with `POST /hooks/<name>`. A hook has its own token (shown once when it is created or renewed; only a hash is stored in `data/hooks.json`, mode 0600, git-ignored), a prompt template, the tools, skills and hosts its runs may use, an optional callback URL and a time limit. The token goes in `Authorization: Bearer <token>`, `X-Hook-Token` or `?token=`; it is valid only for that hook, and the page's token is not needed (and does not work there).
 
 ```sh
 curl -X POST http://localhost:8080/hooks/github-issues \

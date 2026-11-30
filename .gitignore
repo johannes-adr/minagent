@@ -11,3 +11,7 @@ devices.json
 /agents
 .openaikey
 .geminikey
+# settings and state of a running program (see "Configuration" in the README)
+/settings.json
+/data
+*.old

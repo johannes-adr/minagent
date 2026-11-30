@@ -3,8 +3,9 @@
 //! reader is reused; only the name and description are listed in the system prompt of an agent
 //! that can start subagents.
 //!
-//! The implicit agent [`DEFAULT`] has no file and is what the program does without profiles.
-//! This module also composes the system prompt: the base preamble, the project's `AGENTS.md`,
+//! The agent [`DEFAULT`] has a profile like every other (`agents/default/AGENT.md`, created on
+//! the first start, see [`ensure_default`]); without one it still exists, with the program's
+//! defaults but no model. This module also composes the system prompt: the base preamble, the project's `AGENTS.md`,
 //! the profile's instructions and the date.
 
 use crate::connections::ModelRef;
@@ -19,7 +20,7 @@ use std::path::{Path, PathBuf};
 pub const DIR: &str = "agents";
 /// The file of a profile.
 pub const FILE: &str = "AGENT.md";
-/// The agent that needs no file.
+/// The agent the chat, the terminal UI and ACP use unless told otherwise.
 pub const DEFAULT: &str = "default";
 
 /// The system prompt before the tools add their own sentences (see `ToolPolicy::prompt`).
@@ -34,12 +35,15 @@ const AGENTS_MD: &str = "AGENTS.md";
 pub struct Profile {
     pub name: String,
     pub description: String,
-    /// The model, as `<connection>/<model>`.
+    /// The model, as `<connection>/<model>`. Without it the agent has no model.
     pub llm: Option<ModelRef>,
     /// The tools the agent has.
     pub tools: Option<Vec<String>>,
     /// The only skills it may use.
     pub skills: Option<Vec<String>>,
+    /// Skills switched off by default (a chat can change that); the others are on. Ignored
+    /// where `skills` is given.
+    pub disabled_skills: Option<Vec<String>>,
     /// The hosts its scripts may reach.
     pub hosts: Option<Vec<String>>,
     /// What its scripts may do that changes data.
@@ -64,6 +68,7 @@ impl Profile {
             "llm": self.llm.as_ref().map(ToString::to_string),
             "tools": self.tools,
             "skills": self.skills,
+            "disabled_skills": self.disabled_skills,
             "hosts": self.hosts,
             "writes": self.writes.map(Writes::name),
             "live": self.live,
@@ -226,6 +231,9 @@ pub(crate) fn parse(text: &str, dir_name: &str) -> Result<Profile, String> {
     let llm = text_of("llm")?
         .map(|llm| ModelRef::parse(&llm).map_err(|e| format!("`llm`: {e}")))
         .transpose()?;
+    if let Some(llm) = llm.as_ref().filter(|llm| llm.model.is_none()) {
+        return Err(format!("`llm`: {llm} names no model: use <connection>/<model>, e.g. {llm}/gpt-5.5-mini"));
+    }
     let tools = list_of("tools");
     if let Some(tools) = &tools {
         harness::validate_tools(tools).map_err(|e| format!("`tools`: {e}"))?;
@@ -245,6 +253,7 @@ pub(crate) fn parse(text: &str, dir_name: &str) -> Result<Profile, String> {
         llm,
         tools,
         skills: list_of("skills"),
+        disabled_skills: list_of("disabled_skills"),
         hosts,
         writes,
         live: text_of("live")?,
@@ -253,6 +262,67 @@ pub(crate) fn parse(text: &str, dir_name: &str) -> Result<Profile, String> {
         instructions: body.trim().to_owned(),
         location: PathBuf::new(),
     })
+}
+
+/// What the profile of the default agent starts with.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DefaultProfile {
+    /// `<connection>/<model>`.
+    pub llm: Option<String>,
+    pub tools: Option<Vec<String>>,
+    pub disabled_skills: Vec<String>,
+}
+
+impl DefaultProfile {
+    /// The `AGENT.md` text, with the other fields as comments.
+    pub fn text(&self) -> String {
+        let mut out = format!("---\nname: {DEFAULT}\ndescription: The standard agent.\n");
+        match &self.llm {
+            Some(llm) => out += &format!("llm: {llm}\n"),
+            None => out += "# llm: openai/gpt-5.5    # <connection>/<model>; the connections are in settings.json\n",
+        }
+        match &self.tools {
+            Some(tools) => out += &format!("tools: [{}]\n", tools.join(", ")),
+            None => out += "# tools: [execute, use_skill, agent, ask_user, execute_javascript, view_image]   # default: all\n",
+        }
+        if self.disabled_skills.is_empty() {
+            out += "# skills: [paperless]            # the only skills; or disabled_skills: [paperless] to switch some off\n";
+        } else {
+            out += &format!("disabled_skills: [{}]\n", self.disabled_skills.join(", "));
+        }
+        out + "---\n"
+    }
+}
+
+/// Creates `<dir>/default/AGENT.md` unless there is one; whether it did.
+pub fn ensure_default(dir: &Path, profile: &DefaultProfile) -> Result<bool, String> {
+    let at = dir.join(DEFAULT).join(FILE);
+    if at.exists() {
+        return Ok(false);
+    }
+    let fail = |e: std::io::Error| format!("could not write {}: {e}", at.display());
+    fs::create_dir_all(dir.join(DEFAULT)).map_err(fail)?;
+    fs::write(&at, profile.text()).map_err(fail)?;
+    Ok(true)
+}
+
+/// `text` with these frontmatter lines (`key: value`) added before its end; `None` if it has
+/// no frontmatter.
+pub fn with_fields(text: &str, fields: &[(&str, String)]) -> Option<String> {
+    let mut lines: Vec<&str> = text.lines().collect();
+    if lines.first().map(|l| l.trim_end()) != Some("---") {
+        return None;
+    }
+    let end = lines.iter().skip(1).position(|l| l.trim_end() == "---")? + 1;
+    let added: Vec<String> = fields.iter().map(|(key, value)| format!("{key}: {value}")).collect();
+    for (i, line) in added.iter().enumerate() {
+        lines.insert(end + i, line);
+    }
+    let mut out = lines.join("\n");
+    if text.ends_with('\n') {
+        out.push('\n');
+    }
+    Some(out)
 }
 
 /// [`PREAMBLE`] followed by the contents of `AGENTS.md` in `dir`, if there is a non-empty one.
@@ -342,6 +412,7 @@ mod tests {
         let with = |extra: &str| format!("---\nname: a\ndescription: d\n{extra}\n---\nbody");
         assert!(parse(&with(""), "a").is_ok());
         assert!(parse(&with(""), "other").is_err()); // directory mismatch
+        assert!(parse(&with("llm: openai"), "a").is_err()); // no model
         assert!(parse("no frontmatter", "a").is_err());
         assert!(parse("---\nname: a\n---\n", "a").is_err()); // no description
         assert!(parse("---\ndescription: d\n---\n", "a").is_err()); // no name
@@ -384,6 +455,36 @@ mod tests {
         assert_eq!(entries.iter().filter(|(n, _)| n == "default").count(), 1);
         assert_eq!(entries.iter().find(|(n, _)| n == "default").unwrap().1, "mine");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_default_profile_is_created_once_and_parses() {
+        let dir = std::env::temp_dir().join(format!("agent_default_profile_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let filled = DefaultProfile {
+            llm: Some("openai/gpt-5.5".into()),
+            tools: Some(vec!["use_skill".into(), "agent".into()]),
+            disabled_skills: vec!["paperless".into()],
+        };
+        assert!(ensure_default(&dir, &filled).unwrap());
+        assert!(!ensure_default(&dir, &DefaultProfile::default()).unwrap()); // never overwritten
+        let profile = discover(&dir).get(DEFAULT).cloned().unwrap();
+        assert_eq!(profile.llm.unwrap().to_string(), "openai/gpt-5.5");
+        assert_eq!(profile.tools.unwrap(), ["use_skill", "agent"]);
+        assert_eq!(profile.disabled_skills.unwrap(), ["paperless"]);
+        // Without values everything is a comment, and the profile is valid.
+        let bare = parse(&DefaultProfile::default().text(), DEFAULT).unwrap();
+        assert_eq!((bare.llm, bare.tools, bare.skills, bare.disabled_skills), (None, None, None, None));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fields_are_added_to_a_frontmatter() {
+        let text = "---\nname: a\ndescription: d\n# llm: x/y\n---\nBody\n";
+        let changed = with_fields(text, &[("llm", "openai/gpt-5.5".into())]).unwrap();
+        assert_eq!(changed, "---\nname: a\ndescription: d\n# llm: x/y\nllm: openai/gpt-5.5\n---\nBody\n");
+        assert_eq!(parse(&changed, "a").unwrap().llm.unwrap().to_string(), "openai/gpt-5.5");
+        assert!(with_fields("no frontmatter", &[("llm", "x".into())]).is_none());
     }
 
     #[test]

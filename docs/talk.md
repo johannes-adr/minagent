@@ -24,7 +24,7 @@ Scripts can show small pieces of plain HTML on the page, below the answer: a cou
 - A widget with `alarm: true` makes the page play a looping beep (WebAudio, no file) until the widget is removed or replaced. The page needs the autoplay flag of the setup below, or a touch, to be allowed to make sound.
 - `device.say(text)` has the live voice say it if a live session is open (it is closed after 10 s without an utterance), otherwise the page shows it as a note. The widgets are the reliable part of an alarm.
 - Widgets are kept in the server's memory per device and sent again after a reconnect; a server restart forgets them, the scheduled jobs (`schedules/` next to the settings file) stay.
-- The times scripts give as local times use `AGENT_TIMEZONE` (an IANA name, default the system's), and every task the voice hands to the agent starts with the current local time, because the model can not know it.
+- The times scripts give as local times use the `timezone` setting (an IANA name, default the system's), and every task the voice hands to the agent starts with the current local time, because the model can not know it.
 
 ## Pairing
 

@@ -28,8 +28,10 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 /// The sample rate of the audio in both directions (the session has one format).
 pub const RATE: u32 = 24_000;
-/// Used when the profile names no model.
+/// Used when the profile names no model (on an OpenAI connection).
 pub const MODEL: &str = "gpt-live-1.1";
+/// Used when the profile names no model on a Gemini connection.
+pub const GEMINI_MODEL: &str = "gemini-3.8-live";
 pub const VOICE: &str = "marin";
 pub const GEMINI_VOICE: &str = "Kore";
 /// Gemini Live (the key goes in the `x-goog-api-key` header, not in the address).

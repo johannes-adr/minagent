@@ -36,8 +36,8 @@
 //! scheduled job showed it), and nobody is asked.
 //!
 //! Every device has a conversation of its own, in parallel to the chat and the webhook runs
-//! (it takes one of the `AGENT_MAX_PARALLEL` slots while the agent works). It continues for
-//! `AGENT_TALK_IDLE_MINUTES` after the last answer, also across reconnects, and is saved like
+//! (it takes one of the `max_parallel` slots while the agent works). It continues for
+//! `talk.idle_minutes` after the last answer, also across reconnects, and is saved like
 //! a chat, titled `talk: <device>`. The live session itself lasts as long as the connection.
 
 use super::manager::Manager;
@@ -1303,7 +1303,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let model = MockCompletionModel::from_stream_turns(turns);
-        let config = Config::load_from(&dir.join("config.json")).unwrap();
+        let config = Config::load_from(&dir.join("settings.json")).unwrap();
         let factory = Factory::for_test(config, model.clone().into(), dir.clone());
         let store = Store::new(dir.join("sessions"));
         let manager = Manager::new(factory.clone(), store.clone(), slots);
