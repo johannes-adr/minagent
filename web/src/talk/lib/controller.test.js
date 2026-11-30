@@ -396,3 +396,36 @@ describe("the connection", () => {
     expect(r.audio.length).toBe(0);
   });
 });
+
+describe("widgets", () => {
+  it("shows, replaces and removes what the server sends, and forgets them when it sends them again", () => {
+    const r = rig();
+    r.c.handleMessage({ type: "widget", id: "a", html: "<p>1</p>", alarm: false, now: Date.now() + 5000 });
+    r.c.handleMessage({ type: "widget", id: "b", html: "<p>2</p>", alarm: true, now: Date.now() + 5000 });
+    expect(r.state.widgets).toEqual([
+      { id: "a", html: "<p>1</p>", alarm: false },
+      { id: "b", html: "<p>2</p>", alarm: true },
+    ]);
+    // The server's clock is ahead by about 5 s.
+    expect(Math.abs(r.state.clockOffset - 5000)).toBeLessThan(500);
+    r.c.handleMessage({ type: "widget", id: "a", html: "<p>new</p>", alarm: true });
+    expect(r.state.widgets.map((w) => [w.id, w.html])).toEqual([["a", "<p>new</p>"], ["b", "<p>2</p>"]]);
+    r.c.handleMessage({ type: "widget_remove", id: "a" });
+    r.c.handleMessage({ type: "widget_remove", id: "unknown" });
+    expect(r.state.widgets.map((w) => w.id)).toEqual(["b"]);
+    // They stay while the link is down, and a new `ready` starts over (the server sends them again).
+    r.c.onLink("offline");
+    expect(r.state.widgets.length).toBe(1);
+    r.c.handleMessage({ type: "ready", agent: "x", device: "kitchen", tts_sample_rate: 24000, now: Date.now() });
+    expect(r.state.widgets).toEqual([]);
+  });
+
+  it("sends a touch on a button as a widget_event, only while online", () => {
+    const r = rig();
+    r.c.widgetEvent("w1", "stop");
+    expect(r.sent).toEqual([{ type: "widget_event", id: "w1", action: "stop" }]);
+    r.c.onLink("offline");
+    r.c.widgetEvent("w1", "stop");
+    expect(r.sent.length).toBe(1);
+  });
+});

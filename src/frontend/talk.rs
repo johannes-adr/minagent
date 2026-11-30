@@ -11,15 +11,29 @@
 //! Client to server, JSON text frames: `hello` (first, with the device token and the rate of
 //! its audio), `start` (an utterance begins; binary PCM16 mono frames follow), `end` (it
 //! ended), `cancel` (stop the agent's work, drop what is being said), `answer` (to a
-//! `question`) and `approve` (to an `approval`).
+//! `question`), `approve` (to an `approval`) and `widget_event` (`{id, action}`: a touch on a
+//! button of a widget, see below).
 //!
-//! Server to client: `ready`, `transcript` (what the user said; partial ones first, then the
+//! Server to client: `ready` (with `now`, the server's clock in milliseconds), `widget` and
+//! `widget_remove` (see below), `transcript` (what the user said; partial ones first, then the
 //! final one), `text` (fragments of what the voice says), `tool` and `subagent` (as the chat
 //! shows them), `question` (`ask_user`: the voice asks it, and the next utterance is the
 //! answer), `approval` (a touch dialog; never decided by voice), `audio_start`, binary PCM16
 //! frames at `tts_sample_rate`, `audio_end`, `note`, `error`, and `done` after every turn that
 //! was not cancelled (an `error` may come before it). GPT-Live has no event for the end of a
 //! turn: a turn is over when nothing was heard or said for a moment and no task is running.
+//!
+//! Widgets are small pieces of plain HTML that scripts show on the device (`device.show` in
+//! `execute_javascript`; the harness does not know what they are for): `widget` is
+//! `{id, html, alarm, now}` and shows or replaces the widget `id`, `widget_remove` is `{id}`.
+//! The page sanitizes the HTML with a small whitelist (no scripts, styles or links) and gives
+//! it minimal CSS; its only behaviour is generic: `<time data-countdown>` counts down to an
+//! ISO time or epoch milliseconds (corrected by `now`), `<time data-clock>` shows a time,
+//! `<button data-action="x">` sends `widget_event` `{id, action: "x"}`, and `alarm: true`
+//! plays a looping beep while the widget is there. The server keeps the active widgets of a
+//! device in memory and sends them again after every `ready`; an event runs the function the
+//! widget's `on` names for the action, with the rights of the widget (none, unless a
+//! scheduled job showed it), and nobody is asked.
 //!
 //! Every device has a conversation of its own, in parallel to the chat and the webhook runs
 //! (it takes one of the `AGENT_MAX_PARALLEL` slots while the agent works). It continues for
@@ -34,7 +48,10 @@ use crate::devices::{Device, Devices};
 use crate::factory::Factory;
 use crate::harness::Session;
 use crate::sessions::{Choices, Store};
+#[cfg(feature = "javascript")]
+use crate::tools::execute_javascript::{Call, DeviceLink, Host, invoke_with};
 use crate::voice::LiveProvider;
+use crate::widgets::{Widget, Widgets};
 use crate::voice::audio::{Resampler, Unpacker, samples_to_le};
 use crate::voice::live::{self, Live, LiveConfig, LiveEvent};
 use axum::extract::ws::{Message, WebSocket};
@@ -72,6 +89,14 @@ user by a voice that says it in its own words. Answer briefly, in plain short se
 no code blocks and no emojis. Write numbers, dates, times and units the way they are spoken. If you need to ask the user \
 something, keep the question short.";
 
+/// The server's clock in milliseconds since the epoch.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// What an older connection of a device is told when a newer one takes over.
+const REPLACED: &str = "this device was opened somewhere else";
+
 /// What goes to the device.
 #[derive(Debug)]
 pub enum Out {
@@ -92,6 +117,8 @@ struct Hub {
     collect: Mutex<Option<String>>,
     log: Mutex<Vec<Value>>,
     context: Mutex<Option<Value>>,
+    /// What scripts show on the device; it keeps them across connections.
+    widgets: Mutex<Widgets>,
     approvals: Mutex<HashMap<String, oneshot::Sender<bool>>>,
     questions: Mutex<HashMap<String, oneshot::Sender<String>>>,
 }
@@ -126,6 +153,44 @@ impl Hub {
         }
     }
 
+    /// Has the voice say `text` if a live session is open; otherwise the device shows it as a note.
+    #[cfg_attr(not(feature = "javascript"), allow(dead_code))]
+    fn say(&self, text: &str) {
+        let open = self.voice.lock().unwrap().as_ref().is_some_and(|voice| !voice.is_closed());
+        if open {
+            self.tell(text.to_owned());
+        } else {
+            self.push(json!({"type": "note", "text": text}));
+        }
+    }
+
+    /// Shows `widget` on the device (replacing the one with its id).
+    #[cfg_attr(not(feature = "javascript"), allow(dead_code))]
+    fn show(&self, widget: Widget) -> Result<(), String> {
+        let event = widget.event(now_ms());
+        self.widgets.lock().unwrap().put(widget)?;
+        self.send(event);
+        Ok(())
+    }
+
+    /// Removes a widget; whether there was one.
+    #[cfg_attr(not(feature = "javascript"), allow(dead_code))]
+    fn hide(&self, id: &str) -> bool {
+        let removed = self.widgets.lock().unwrap().remove(id);
+        if removed {
+            self.send(json!({"type": "widget_remove", "id": id}));
+        }
+        removed
+    }
+
+    /// The widgets again, for a device that just connected.
+    fn resend_widgets(&self) {
+        let now = now_ms();
+        for widget in self.widgets.lock().unwrap().list() {
+            self.send(widget.event(now));
+        }
+    }
+
     fn set_voice(&self, voice: Option<mpsc::UnboundedSender<String>>) {
         *self.voice.lock().unwrap() = voice;
     }
@@ -138,6 +203,11 @@ impl Hub {
     /// Makes `tx` the connection that gets everything from now on; the previous one ends.
     fn attach(&self, tx: mpsc::UnboundedSender<Out>) -> u64 {
         let mut sink = self.sink.lock().unwrap();
+        // A device has one connection: the newer one wins. The older page is told so, so that it
+        // doesn't connect again and push the newer one out in turn (two open pages would loop).
+        if let Some(old) = &sink.1 {
+            let _ = old.send(Out::Json(json!({"type": "error", "code": "replaced", "text": REPLACED})));
+        }
         sink.0 += 1;
         sink.1 = Some(tx);
         sink.0
@@ -311,6 +381,12 @@ pub struct Talk {
     conversations: Mutex<HashMap<String, Arc<Conversation>>>,
     /// Called when a session was saved, so that the pages reload their lists.
     changed: Arc<dyn Fn() + Send + Sync>,
+    /// What scripts of the widgets' buttons reach (`schedule`, `device`).
+    #[cfg(feature = "javascript")]
+    host: Mutex<Option<Arc<Host>>>,
+    /// The zone the agent is told the time in.
+    #[cfg(feature = "javascript")]
+    zone: Mutex<Option<jiff::tz::TimeZone>>,
 }
 
 impl Talk {
@@ -330,7 +406,27 @@ impl Talk {
             voice: RwLock::new(voice),
             conversations: Mutex::default(),
             changed,
+            #[cfg(feature = "javascript")]
+            host: Mutex::default(),
+            #[cfg(feature = "javascript")]
+            zone: Mutex::default(),
         })
+    }
+
+    /// Lets the scripts of widgets reach `host`, and tells the agent the time in `zone`.
+    #[cfg(feature = "javascript")]
+    pub fn set_host(&self, host: Arc<Host>, zone: jiff::tz::TimeZone) {
+        *self.host.lock().unwrap() = Some(host);
+        *self.zone.lock().unwrap() = Some(zone);
+    }
+
+    /// What the agent is told with every task: the local time, which the model can not know.
+    fn time_note(&self) -> String {
+        #[cfg(feature = "javascript")]
+        if let Some(zone) = &*self.zone.lock().unwrap() {
+            return format!("[Local time now: {}]\n", crate::schedules::now_line(zone, jiff::Timestamp::now()));
+        }
+        String::new()
     }
 
     /// Uses `voice` instead of the configured connections (tests).
@@ -388,6 +484,15 @@ impl Talk {
         self.devices.lock().unwrap().find(token).cloned()
     }
 
+    /// The conversation of the device `name`, which must exist.
+    #[cfg(feature = "javascript")]
+    fn known(&self, name: &str) -> Result<Arc<Conversation>, String> {
+        if !self.knows(name) {
+            return Err(format!("unknown device {name:?}"));
+        }
+        Ok(self.conversation(name))
+    }
+
     fn conversation(&self, device: &str) -> Arc<Conversation> {
         self.conversations.lock().unwrap().entry(device.to_owned()).or_insert_with(Conversation::new).clone()
     }
@@ -413,7 +518,9 @@ impl Talk {
             "agent": connection.device.agent,
             "device": connection.device.name,
             "tts_sample_rate": live::RATE,
+            "now": now_ms(),
         }));
+        connection.hub().resend_widgets();
         let conversation = connection.conversation.clone();
         connection.run(stream, writer).await;
         conversation.hub().detach(generation);
@@ -460,6 +567,7 @@ impl Talk {
     /// A new session of the device's agent, with the voice note, saved at once so that its id is taken.
     fn begin(&self, conversation: &Conversation, device: &Device) -> Result<State, String> {
         let mut setup = self.factory.setup(&device.agent)?;
+        setup.tools = setup.tools.with_device(&device.name);
         setup.preamble.push_str(VOICE_NOTE);
         let session = Session::from_setup(setup, conversation.frontend.clone());
         let id = self.store.new_id();
@@ -480,6 +588,64 @@ impl Talk {
     /// Whether `state` is the conversation the device continues.
     fn continues(&self, state: &Option<State>, device: &Device) -> bool {
         state.as_ref().is_some_and(|s| s.agent == device.agent && s.last.elapsed() <= self.idle())
+    }
+}
+
+/// Calls the function of `widget` that answers `action`, with the widget's rights.
+#[cfg(feature = "javascript")]
+async fn run_widget(talk: &Talk, device: &str, widget: &Widget, action: &str) -> Result<(), String> {
+    let (module, function) = widget.handler(action).ok_or("the widget has no such action")?;
+    let call = Call {
+        module: module.to_owned(),
+        function: function.to_owned(),
+        args: widget.args.clone(),
+        context: json!({"id": widget.id, "device": device, "action": action}),
+        device: Some(device.to_owned()),
+        rights: widget.rights.clone(),
+    };
+    let host = talk.host.lock().unwrap().clone();
+    let output = invoke_with(host, call).await;
+    if output.starts_with("ok") {
+        return Ok(());
+    }
+    let reason = output.split_once("stderr:\n").map_or(output.as_str(), |(_, rest)| rest).lines().next().unwrap_or_default();
+    Err(format!("the action {action} of the widget {} failed: {}", widget.id, reason.chars().take(200).collect::<String>()))
+}
+
+#[cfg(not(feature = "javascript"))]
+async fn run_widget(_: &Talk, _: &str, _: &Widget, _: &str) -> Result<(), String> {
+    Err("this build has no scripts".into())
+}
+
+/// What scripts do on the devices: the conversation of a device keeps its widgets and says things.
+#[cfg(feature = "javascript")]
+impl DeviceLink for Talk {
+    fn knows(&self, device: &str) -> bool {
+        self.devices.lock().unwrap().get(device).is_some()
+    }
+
+    fn only(&self) -> Option<String> {
+        match self.devices.lock().unwrap().list() {
+            [device] => Some(device.name.clone()),
+            _ => None,
+        }
+    }
+
+    fn say(&self, device: &str, text: &str) -> Result<(), String> {
+        self.known(device)?.hub().say(text);
+        Ok(())
+    }
+
+    fn show(&self, device: &str, widget: Widget) -> Result<(), String> {
+        self.known(device)?.hub().show(widget)
+    }
+
+    fn hide(&self, device: &str, id: &str) -> Result<bool, String> {
+        Ok(self.known(device)?.hub().hide(id))
+    }
+
+    fn widgets(&self, device: &str) -> Result<Vec<Widget>, String> {
+        Ok(self.known(device)?.hub().widgets.lock().unwrap().list())
     }
 }
 
@@ -612,10 +778,28 @@ impl Connection {
                     self.error("no approval with this id is waiting");
                 }
             }
+            "widget_event" => self.widget_event(&message),
             "hello" => self.error("hello was sent already"),
             other => self.error(format!("unknown message type {other:?}")),
         }
         true
+    }
+
+    /// A touch on a button of a widget: calls the function its `on` names for the action.
+    fn widget_event(&self, message: &Value) {
+        let (id, action) = (message["id"].as_str().unwrap_or_default(), message["action"].as_str().unwrap_or_default());
+        let Some(widget) = self.hub().widgets.lock().unwrap().get(id).cloned() else {
+            return self.error("no widget with this id is shown");
+        };
+        if widget.handler(action).is_none() {
+            return self.error(format!("the widget {id} has no action {action:?}"));
+        }
+        let (talk, conversation, device, action) = (self.talk.clone(), self.conversation.clone(), self.device.name.clone(), action.to_owned());
+        tokio::spawn(async move {
+            if let Err(error) = run_widget(&talk, &device, &widget, &action).await {
+                conversation.hub().send(json!({"type": "error", "text": error}));
+            }
+        });
     }
 
     /// Whether the device may still talk (it can be deleted, or get a new token, meanwhile).
@@ -1017,7 +1201,7 @@ async fn run_task(ctx: &Ctx, task: String, cancel: &Notify) -> Option<Result<Str
 
     hub.set_collect(Some(String::new()));
     let prompt = async {
-        let result = state.session.prompt(task).await;
+        let result = state.session.prompt(format!("{}{task}", talk.time_note())).await;
         drop(slot);
         result
     };
@@ -1249,6 +1433,8 @@ mod tests {
         let silence = || mock::audio_event(&[0; 100]);
         answers(&rig, vec![silence(), says("Es ist "), says("sonnig."), mock::audio_event(&[7; 100]), silence(), mock::audio_event(&[8; 100]), silence()]);
         let (mut ws, ready) = connect(&rig).await;
+        assert!(ready["now"].as_u64().is_some_and(|now| now > 1_700_000_000_000), "{ready}");
+        let ready = json!({"type": "ready", "agent": ready["agent"], "device": ready["device"], "tts_sample_rate": ready["tts_sample_rate"]});
         assert_eq!(ready, json!({"type": "ready", "agent": "default", "device": "kitchen", "tts_sample_rate": 24000}));
         speak(&mut ws).await;
         let got = until(&mut ws, is("done")).await;
@@ -1298,6 +1484,24 @@ mod tests {
         assert_eq!(saved.log[2]["text"], "Es ist sonnig.");
     }
 
+    /// The model can not know the time: every task the voice hands over carries it, in the configured zone.
+    #[cfg(feature = "javascript")]
+    #[tokio::test]
+    async fn a_task_carries_the_local_time_and_the_conversation_is_the_devices() {
+        use crate::schedules::Schedules;
+        let rig = rig(vec![say("Es ist sonnig.")], 4).await;
+        let zone = jiff::tz::TimeZone::get("Europe/Berlin").unwrap();
+        let schedules = Schedules::load(std::env::temp_dir().join(format!("agent_talk_time_{}", std::process::id())), zone.clone()).unwrap();
+        rig.talk.set_host(Arc::new(Host { schedules, devices: rig.talk.clone() }), zone);
+        hears(&rig, 1, &["Wie spät ist es?"], Some("Wie spät ist es?"));
+        let (mut ws, _) = connect(&rig).await;
+        speak(&mut ws).await;
+        until(&mut ws, is("done")).await;
+        let request = format!("{:?}", rig.model.requests()[0]);
+        assert!(request.contains("[Local time now: ") && request.contains("(Europe/Berlin)]"), "{request}");
+        assert!(request.contains("Wie spät ist es?"), "{request}");
+    }
+
     #[tokio::test]
     async fn the_live_session_is_configured_for_the_device() {
         let rig = rig(vec![], 4).await;
@@ -1314,6 +1518,93 @@ mod tests {
         assert_eq!(rig.script.auth.lock().unwrap().len(), 1);
         drop(ws);
         wait_until("the session is closed", || !received(&rig, "session.close").is_empty()).await;
+    }
+
+    #[cfg(feature = "javascript")]
+    fn widget(id: &str) -> Widget {
+        Widget {
+            id: id.into(),
+            html: "<p>x</p>".into(),
+            alarm: true,
+            module: None,
+            on: Default::default(),
+            args: json!({}),
+            rights: Default::default(),
+        }
+    }
+
+    /// Widgets of scripts are sent at once, stay across a reconnect and are removed again; a
+    /// `say` without a live session is shown as a note.
+    #[cfg(feature = "javascript")]
+    #[tokio::test]
+    async fn widgets_are_shown_resent_after_a_reconnect_and_removed() {
+        let rig = rig(vec![], 4).await;
+        let (mut ws, _) = connect(&rig).await;
+        rig.talk.show("kitchen", widget("w1")).unwrap();
+        let Got::Json(shown) = get_next(&mut ws).await.unwrap() else { panic!() };
+        assert_eq!((shown["type"].as_str(), shown["id"].as_str(), shown["alarm"].as_bool()), (Some("widget"), Some("w1"), Some(true)));
+        assert!(shown["now"].as_u64().is_some());
+        rig.talk.say("kitchen", "Die Nudeln sind fertig").unwrap();
+        let Got::Json(note) = get_next(&mut ws).await.unwrap() else { panic!() };
+        assert_eq!((note["type"].as_str(), note["text"].as_str()), (Some("note"), Some("Die Nudeln sind fertig")));
+        // Showing it again replaces it, not adds it.
+        rig.talk.show("kitchen", Widget { html: "<p>y</p>".into(), ..widget("w1") }).unwrap();
+        assert_eq!(rig.talk.widgets("kitchen").unwrap().len(), 1);
+        drop(ws);
+
+        // A device that connects later gets the widget right after `ready`.
+        let (mut again, ready) = connect(&rig).await;
+        assert_eq!(ready["type"], "ready");
+        let Got::Json(resent) = get_next(&mut again).await.unwrap() else { panic!() };
+        assert_eq!((resent["type"].as_str(), resent["html"].as_str()), (Some("widget"), Some("<p>y</p>")));
+        assert_eq!(rig.talk.hide("kitchen", "w1"), Ok(true));
+        let Got::Json(gone) = get_next(&mut again).await.unwrap() else { panic!() };
+        assert_eq!(gone, json!({"type": "widget_remove", "id": "w1"}));
+        assert_eq!(rig.talk.hide("kitchen", "w1"), Ok(false));
+        assert!(rig.talk.show("attic", widget("w2")).unwrap_err().contains("unknown device"));
+    }
+
+    /// A touch on a widget calls the function its `on` names, with the widget's rights and context.
+    #[cfg(feature = "javascript")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_widget_event_calls_the_function_of_the_widget() {
+        use crate::schedules::Schedules;
+        let name = format!("talktest-widget-{}", std::process::id());
+        let skill = std::env::current_dir().unwrap().join(crate::tools::skills::DIR).join(&name);
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("w.js"),
+            "export function stop(args, ctx) { device.hide(ctx.id); device.say(args.word + ' ' + ctx.action + ' ' + ctx.device); }\n\
+             export function boom() { throw new Error('kaputt'); }\n",
+        )
+        .unwrap();
+        let rig = rig(vec![], 4).await;
+        let zone = jiff::tz::TimeZone::get("Europe/Berlin").unwrap();
+        let schedules = Schedules::load(std::env::temp_dir().join(format!("agent_talk_sched_{}", std::process::id())), zone.clone()).unwrap();
+        rig.talk.set_host(Arc::new(Host { schedules, devices: rig.talk.clone() }), zone);
+        let (mut ws, _) = connect(&rig).await;
+        let module = format!("skill:{name}/w.js");
+        let on = [("stop", "stop"), ("boom", "boom")].map(|(a, f)| (a.to_owned(), f.to_owned())).into();
+        rig.talk.show("kitchen", Widget { module: Some(module), on, args: json!({"word": "ok"}), ..widget("w1") }).unwrap();
+        until(&mut ws, is("widget")).await;
+
+        send(&mut ws, json!({"type": "widget_event", "id": "nope", "action": "stop"})).await;
+        let Got::Json(error) = get_next(&mut ws).await.unwrap() else { panic!() };
+        assert!(error["text"].as_str().unwrap().contains("no widget"), "{error}");
+        send(&mut ws, json!({"type": "widget_event", "id": "w1", "action": "other"})).await;
+        let Got::Json(error) = get_next(&mut ws).await.unwrap() else { panic!() };
+        assert!(error["text"].as_str().unwrap().contains("no action"), "{error}");
+
+        send(&mut ws, json!({"type": "widget_event", "id": "w1", "action": "boom"})).await;
+        let Got::Json(error) = get_next(&mut ws).await.unwrap() else { panic!() };
+        assert!(error["text"].as_str().unwrap().contains("kaputt"), "{error}");
+
+        send(&mut ws, json!({"type": "widget_event", "id": "w1", "action": "stop"})).await;
+        let got = until(&mut ws, is("note")).await;
+        assert!(got.iter().any(|g| g.kind() == "widget_remove"), "{got:?}");
+        let Some(Got::Json(note)) = got.last() else { panic!() };
+        assert_eq!(note["text"], "ok stop kitchen");
+        let _ = std::fs::remove_dir_all(skill);
     }
 
     #[tokio::test]
@@ -1652,6 +1943,9 @@ mod tests {
         let rig = rig(vec![], 4).await;
         let (mut first, _) = connect(&rig).await;
         let (mut second, _) = connect(&rig).await;
+        // The older page is told why, so that it doesn't connect again and push the newer one out.
+        let Some(Got::Json(error)) = get_next(&mut first).await else { panic!("no error") };
+        assert_eq!((error["type"].as_str(), error["code"].as_str()), (Some("error"), Some("replaced")), "{error}");
         assert!(get_next(&mut first).await.is_none());
         speak(&mut second).await;
         until(&mut second, is("done")).await;

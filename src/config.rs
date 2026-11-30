@@ -13,7 +13,7 @@ use rig_core::DynModel;
 use rig_core::operation::Completion;
 use rig_core::providers::anthropic::{self, AnthropicConfig};
 use rig_core::providers::ollama::{self, OllamaConfig};
-use rig_core::providers::openai::{self, OpenAIConfig};
+use rig_core::providers::openai::{self, OpenAIConfig, Route};
 use rig_core::serde_json::{self, Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -106,6 +106,12 @@ pub const VARS: &[Var] = &[
         kind: "number",
         example: "",
         doc: "Voice devices (/api/talk): how many minutes a spoken conversation continues after the last answer; then the next utterance starts a new session. Empty means 5",
+    },
+    Var {
+        name: "AGENT_TIMEZONE",
+        kind: "text",
+        example: "",
+        doc: "Time zone (IANA name, e.g. Europe/Berlin) for scheduled jobs: the local times scripts give to schedule.call and the time the voice agent is told; empty uses the system's. Applied when the program starts",
     },
     Var {
         name: "AGENT_TOOLS",
@@ -326,7 +332,10 @@ impl Config {
             crate::harness::validate_tools(&tools).map_err(|e| format!("AGENT_TOOLS: {e}"))?;
         }
         #[cfg(feature = "javascript")]
-        self.javascript()?;
+        {
+            self.javascript()?;
+            self.timezone()?;
+        }
         Ok(())
     }
 
@@ -456,6 +465,12 @@ impl Config {
             Ok(minutes) if minutes > 0 => Ok(std::time::Duration::from_secs(minutes * 60)),
             _ => Err(format!("AGENT_TALK_IDLE_MINUTES must be a number of minutes, e.g. 5, not {value:?}")),
         }
+    }
+
+    /// The time zone of scheduled jobs (`AGENT_TIMEZONE`, else the system's).
+    #[cfg(feature = "javascript")]
+    pub fn timezone(&self) -> Result<jiff::tz::TimeZone, String> {
+        crate::schedules::zone(self.get("AGENT_TIMEZONE"))
     }
 
     /// A comma-separated list of hosts, trimmed and lowercase.
@@ -595,7 +610,9 @@ fn build_model(connection: &Connection, model: &str) -> DynModel<Completion> {
         Kind::OpenAI => {
             let mut c = OpenAIConfig::new(key);
             if let Some(url) = url {
-                c = c.with_base_url(url);
+                // Other OpenAI-compatible servers (Gemini, vLLM, LM Studio, ...) mostly have no
+                // Responses API, which rig uses for OpenAI itself; all of them have Chat Completions.
+                c = c.with_base_url(url).with_route(Route::Chat);
             }
             c.client().completion(model).into()
         }
@@ -832,6 +849,16 @@ mod tests {
             assert_eq!(mode & 0o077, 0, "{mode:o}");
         }
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[cfg(feature = "javascript")]
+    #[test]
+    fn the_time_zone_is_an_iana_name_or_the_systems() {
+        assert!(config(&[]).timezone().is_ok());
+        let berlin = config(&[("AGENT_TIMEZONE", "Europe/Berlin")]);
+        assert_eq!(berlin.timezone().unwrap().iana_name(), Some("Europe/Berlin"));
+        let wrong = config(&[("AGENT_TIMEZONE", "Berlin, Germany")]);
+        assert!(wrong.timezone().is_err() && wrong.validate().unwrap_err().contains("AGENT_TIMEZONE"));
     }
 
     #[test]

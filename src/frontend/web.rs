@@ -181,6 +181,15 @@ impl Web {
                 let _ = changed.send(json!({"type": "sessions"}));
             }),
         );
+        // Scripts reach the scheduled jobs and the voice devices through this.
+        #[cfg(feature = "javascript")]
+        {
+            let zone = factory.config().timezone().map_err(io::Error::other)?;
+            let schedules = crate::schedules::Schedules::load(crate::schedules::path_for(&config_path), zone.clone()).map_err(io::Error::other)?;
+            let host = Arc::new(crate::tools::execute_javascript::Host { schedules, devices: talk.clone() });
+            talk.set_host(host.clone(), zone);
+            crate::tools::execute_javascript::connect(host);
+        }
         let web = Self {
             token: random_token()?,
             auth: Auth::load(auth::path_for(&config_path))?,
@@ -1657,8 +1666,10 @@ pub async fn run(web: Arc<Web>, inbox: Inbox, session: Session, addr: &str) -> i
     }
 }
 
-/// Starts the tasks that run the chat's commands and the webhook runs.
+/// Starts the tasks that run the chat's commands, the webhook runs and the scheduled jobs.
 fn spawn_tasks(web: &Arc<Web>, inbox: Inbox, session: Session) {
+    #[cfg(feature = "javascript")]
+    tokio::spawn(crate::tools::execute_javascript::run_schedules());
     tokio::spawn(worker(web.clone(), session, inbox));
     let changed = web.clone();
     tokio::spawn(web.manager.clone().dispatch(Arc::new(move || changed.sessions_changed())));

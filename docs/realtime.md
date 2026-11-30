@@ -20,6 +20,7 @@ Pi ◀──PCM── minagent ◀── voice audio ◀┘ function result, sai
 - The live API has no end-of-response event: a turn is over (`audio_end`, `done`) when 1.5 s pass with nothing heard or said and no task runs. An utterance nothing reacts to ends after 8 s with an empty transcript.
 - Barge-in: a new `start` or `cancel` stops the agent's task (unless it waits for an answer), closes the audio and drops the voice's output until the user speaks. The model's own interruption handling is not controlled; there is no cancel event in GPT-Live.
 - The session saved as `talk: <device>` holds what was heard and said and the agent's own history.
+- Scripts can have the voice say something later: `device.say(text)` (and a scheduled call of a skill function) goes through `Live::say` like an `ask_user` question, so the model words it itself; without an open live session the device only shows it as a note. Every task the voice hands over starts with `[Local time now: ...]` (`AGENT_TIMEZONE`). Widgets and the alarm beep are described in [talk.md](talk.md).
 
 ## Checked against the live service
 

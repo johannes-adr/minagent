@@ -33,6 +33,11 @@ export const DEFAULTS = {
 
 const SAMPLES_PER_MS = 16;
 
+/** `list` with `item` in place of the one with its id, or at the end. */
+function upsert(list, item) {
+  return list.some((w) => w.id === item.id) ? list.map((w) => (w.id === item.id ? item : w)) : [...list, item];
+}
+
 export class Controller {
   /**
    * `io`: {send(message), sendAudio(arrayBuffer), player: {init(rate), push(int16), flush(),
@@ -83,6 +88,8 @@ export class Controller {
       question: null,
       approval: null,
       notice: "",
+      widgets: [], // what scripts show: [{id, html, alarm}]
+      clockOffset: 0, // the server's clock minus this page's, in ms
       wakeScore: 0,
       wake: "off", // off | loading | ready | error
       vad: "off",
@@ -159,7 +166,14 @@ export class Controller {
     switch (message.type) {
       case "ready":
         this.io.player.init(message.tts_sample_rate);
-        this.set({ agent: message.agent || "", device: message.device || "" });
+        // The server sends the widgets again right after `ready`.
+        this.set({ agent: message.agent || "", device: message.device || "", widgets: [], ...this.offset(message) });
+        break;
+      case "widget":
+        this.set({ widgets: upsert(this.state.widgets, { id: message.id, html: message.html || "", alarm: !!message.alarm }), ...this.offset(message) });
+        break;
+      case "widget_remove":
+        this.set({ widgets: this.state.widgets.filter((w) => w.id !== message.id) });
         break;
       case "transcript":
         this.muted = false;
@@ -212,6 +226,16 @@ export class Controller {
       default:
         break;
     }
+  }
+
+  /** The clock offset a message with the server's `now` tells (nothing if it has none). */
+  offset(message) {
+    return typeof message.now === "number" ? { clockOffset: message.now - Date.now() } : {};
+  }
+
+  /** A touch on a button of a widget. */
+  widgetEvent(id, action) {
+    if (this.state.link === "online") this.io.send(protocol.widgetEvent(id, action));
   }
 
   /** Binary frame: PCM16 of the spoken answer. */

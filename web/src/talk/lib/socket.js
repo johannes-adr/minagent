@@ -36,6 +36,7 @@ export class TalkSocket {
     this.onStatus("connecting", "");
     this.ready = false;
     this.lastError = "";
+    this.replaced = false;
     const ws = new this.WebSocketImpl(this.url);
     ws.binaryType = "arraybuffer";
     this.ws = ws;
@@ -51,8 +52,10 @@ export class TalkSocket {
         this.ready = true;
         this.attempt = 0;
         this.onStatus("online", "");
-      } else if (message.type === "error" && !this.ready) {
+      } else if (message.type === "error" && (!this.ready || message.code === "replaced")) {
         this.lastError = String(message.text || "");
+        // Another page took this device over: connecting again would push that one out in turn.
+        this.replaced = message.code === "replaced";
       }
       this.onMessage(message);
     };
@@ -63,6 +66,10 @@ export class TalkSocket {
       if (!this.ready && /token/i.test(this.lastError)) {
         this.stopped = true;
         this.onStatus("refused", this.lastError);
+        return;
+      }
+      if (this.replaced) {
+        this.onStatus("offline", this.lastError);
         return;
       }
       const wait = backoff(this.attempt++, this.random);

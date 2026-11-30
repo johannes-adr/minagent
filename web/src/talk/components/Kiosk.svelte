@@ -3,6 +3,7 @@
   import Clock from "./Clock.svelte";
   import Level from "./Level.svelte";
   import Dialogs from "./Dialogs.svelte";
+  import Widgets from "./Widgets.svelte";
   import SettingsOverlay from "./SettingsOverlay.svelte";
 
   let settingsOpen = $state(false);
@@ -73,6 +74,8 @@
     {/if}
     {#if view?.notice}<p class="notice">{view.notice}</p>{/if}
   </section>
+
+  <Widgets widgets={view?.widgets ?? []} offset={view?.clockOffset ?? 0} onaction={(id, action) => current()?.controller.widgetEvent(id, action)} />
 
   <footer>
     <div class="hint">{hint}</div>

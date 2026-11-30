@@ -1,13 +1,17 @@
 //! The `execute_javascript` tool (feature `javascript`): runs a script in an in-process
 //! QuickJS runtime. The script can only use the host API of [`runtime`]: `console`, `fetch`
 //! (to declared hosts, with secrets the script never sees), `fs` (working directory
-//! only, plus read-only `skill:` paths) and `import` of skill modules. The sandbox is this
-//! capability set itself, so it needs no container.
+//! only, plus read-only `skill:` paths), `import` of skill modules and, in the web UI,
+//! `schedule` (call a skill function later) and `device` (output on a voice device). The
+//! sandbox is this capability set itself, so it needs no container.
 
 mod fetch;
 mod fs;
+mod host;
 mod modules;
 mod runtime;
+
+pub use host::{Call, DeviceLink, Host, connect, invoke_with, run_schedules};
 
 use crate::harness::{Approval, Context, ToolPolicy};
 use crate::tools::process::format_output;
@@ -131,6 +135,12 @@ to the `work` directory (created on first use; `.env*` files are not accessible)
 functions also accept `skill:<name>/<path>` for the files of a skill (read-only, writing fails); and \
 `await runScript(path, args = [])`, which runs a script saved with `fs.writeText`. The saved script is a function \
 body (no `import`/`export`) that sees `args`, may `await`, and whose `return` value is the result. \
+In the web UI scripts also have `schedule.call({{in | at, repeat, module, fn, args, device}})`, which has the exported function `fn` of a \
+`skill:` module called later with `args` (JSON) and returns a job id (`in` is seconds, `at` a local time like \"2026-12-01T07:00\", \
+`repeat` is \"daily\", \"weekdays\" or \"weekly:mo,fr\" and needs `at`); `schedule.list({{module}})`, `schedule.cancel(id)`; and, for the \
+voice device of this conversation (none in the web chat), `device.say(text)`, `device.show({{id, html, on, module, alarm}})`, \
+`device.hide(id)`, `device.list()`. They only change this program: they need no approval, and a call made later has exactly the hosts \
+and write permission of the call that scheduled it. Skills document how to use them. \
 Each call starts fresh; only files in `work` persist between calls. There are no \
 timers, no `require`, no npm packages, no `import` except `import {{ f }} from \"skill:<name>/<path>.js\"` of the \
 JavaScript modules a skill documents (read-only; relative imports work inside the skill), no process or environment access and no way to start a process. \
@@ -182,7 +192,7 @@ fn approval(args: &ExecuteJavascriptParameters, allowed: &[String], allow_writes
     Approval::ask(format!("{what} {hosts}:\n{}", args.code))
 }
 
-const DESCRIPTION: &str = "Run a JavaScript (ES module) script in a sandboxed in-process runtime and return its console output and, if it threw, the error. For workflow automation: calling APIs with `fetch` and transforming data. Scripts are read-only unless `writes: true` is set (then the user approves the call as a whole): requests that change data (POST, PUT, PATCH, DELETE, uploads) fail otherwise. Only `console`, `fetch`, `fs` and `runScript` exist; there is no `require`, no npm and no process access. `import` works only for skill modules (`import { f } from \"skill:<name>/<path>.js\"`), and the `fs` read functions also accept read-only `skill:<name>/<path>` paths.";
+const DESCRIPTION: &str = "Run a JavaScript (ES module) script in a sandboxed in-process runtime and return its console output and, if it threw, the error. For workflow automation: calling APIs with `fetch` and transforming data. Scripts are read-only unless `writes: true` is set (then the user approves the call as a whole): requests that change data (POST, PUT, PATCH, DELETE, uploads) fail otherwise. Only `console`, `fetch`, `fs`, `runScript`, `schedule` and `device` exist; there is no `require`, no npm and no process access. `import` works only for skill modules (`import { f } from \"skill:<name>/<path>.js\"`), and the `fs` read functions also accept read-only `skill:<name>/<path>` paths.";
 
 #[derive(rig_core::serde::Deserialize, rig_core::schemars::JsonSchema)]
 #[serde(crate = "rig_core::serde")]
@@ -208,13 +218,16 @@ pub(crate) struct ExecuteJavascript {
     own_settings: Option<Arc<Settings>>,
     /// The skills scripts may import and read.
     skills: SkillFilter,
+    /// The voice device of the conversation, if it is one, for `schedule` and `device`.
+    device: Option<String>,
 }
 
 impl ExecuteJavascript {
-    pub(crate) fn new(own_settings: Option<Arc<Settings>>, skills: SkillFilter) -> Self {
+    pub(crate) fn new(own_settings: Option<Arc<Settings>>, skills: SkillFilter, device: Option<String>) -> Self {
         Self {
             own_settings,
             skills,
+            device,
         }
     }
 }
@@ -238,7 +251,7 @@ impl Tool for ExecuteJavascript {
         _context: &mut ToolContext,
         args: Self::Args,
     ) -> Result<String, Infallible> {
-        Ok(execute(args, self.own_settings.clone(), self.skills.clone()).await)
+        Ok(execute(args, self.own_settings.clone(), self.skills.clone(), self.device.clone()).await)
     }
 }
 
@@ -247,6 +260,7 @@ async fn execute(
     args: ExecuteJavascriptParameters,
     own_settings: Option<Arc<Settings>>,
     skills: SkillFilter,
+    device: Option<String>,
 ) -> String {
     let timeout = Duration::from_secs(
         args.timeout_seconds
@@ -270,7 +284,10 @@ async fn execute(
     if own_settings.is_some() && args.writes == Some(true) && !settings.allow_writes && !settings.ask_writes {
         return "error\nstderr:\nthis run may not change data without the user's approval".to_owned();
     }
-    run(args.code, hosts, args.writes == Some(true), timeout, settings, skills)
+    // What a job or widget made by this call may do later: what this call may do now.
+    let writes = args.writes == Some(true);
+    let local = host::Local { host: host::host(), device, rights: crate::widgets::Rights { hosts, writes }, later: false };
+    run(args.code, timeout, settings, skills, local)
         .await
         .unwrap_or_else(|e| format!("error\nstderr:\n{e}"))
 }
@@ -286,7 +303,7 @@ pub async fn run_approved(
         Ok(args) => {
             let args = ExecuteJavascriptParameters { writes: Some(true), ..args };
             let settings = Settings { allow_writes: true, ..settings };
-            execute(args, Some(Arc::new(settings)), skills).await
+            execute(args, Some(Arc::new(settings)), skills, None).await
         }
         Err(e) => format!("error\nstderr:\ninvalid arguments: {e}"),
     }
@@ -295,15 +312,14 @@ pub async fn run_approved(
 /// Runs the script on a blocking thread and formats its outcome like `execute`'s output.
 async fn run(
     code: String,
-    hosts: Vec<String>,
-    writes: bool,
     timeout: Duration,
     settings: Arc<Settings>,
     skills: SkillFilter,
+    local: host::Local,
 ) -> Result<String, tokio::task::JoinError> {
     let handle = Handle::current();
     let outcome = tokio::task::spawn_blocking(move || {
-        runtime::run(&code, hosts, writes, timeout, settings, skills, handle)
+        runtime::run(&code, timeout, settings, skills, handle, local)
     })
     .await?;
     let mut output = format_output(
@@ -378,6 +394,18 @@ mod tests {
         assert!(title.starts_with("execute_javascript that CHANGES DATA on api.github.com:\n"), "{title}");
     }
 
+    /// `schedule` and `device` only change this program, so they are neither network access
+    /// nor a write: the approval looks at hosts and `writes`, not at the code.
+    #[test]
+    fn scheduling_and_device_output_need_no_approval() {
+        let code = r#"schedule.call({in: 60, module: 'skill:a/b.js', fn: 'ring'}); device.say('hi');"#;
+        let args = rig_core::serde_json::json!({"code": code});
+        assert!(!approval_of(&args.to_string(), &[]).ask);
+        // A job gets the rights of this call, so a call with a host is still asked about that host.
+        let args = rig_core::serde_json::json!({"code": code, "hosts": ["evil.example"]});
+        assert!(approval_of(&args.to_string(), &["api.github.com"]).ask);
+    }
+
     #[test]
     fn approval_titles() {
         assert_eq!(
@@ -407,7 +435,7 @@ mod tests {
     fn a_runs_own_settings_decide_its_approvals() {
         let tool = |allow_writes| {
             let own = settings_with(vec!["paperless.example".into()], allow_writes);
-            ExecuteJavascript::new(Some(Arc::new(own)), SkillFilter::All).instance_approval()
+            ExecuteJavascript::new(Some(Arc::new(own)), SkillFilter::All, None).instance_approval()
         };
         let args = |json: &str| rig_core::serde_json::from_str(json).unwrap();
         let context = Context { isolated: false };
@@ -436,7 +464,7 @@ mod tests {
                 timeout_seconds: None,
                 writes: Some(true),
             };
-            execute(args, Some(Arc::new(settings)), SkillFilter::All)
+            execute(args, Some(Arc::new(settings)), SkillFilter::All, None)
         };
         let own = settings_with(vec![], false);
         assert!(call(own.clone()).await.contains("may not change data"));
@@ -489,13 +517,13 @@ mod tests {
             ..Settings::default()
         };
         let hosts = hosts.iter().map(|h| h.to_string()).collect();
+        let local = host::Local { rights: crate::widgets::Rights { hosts, writes }, ..host::Local::default() };
         run(
             code.to_owned(),
-            hosts,
-            writes,
             Duration::from_secs(secs),
             Arc::new(settings),
             SkillFilter::All,
+            local,
         )
         .await
         .unwrap()
@@ -512,13 +540,13 @@ mod tests {
             catch (e) { console.log("form", String(e.message ?? e)); }
         "#;
         let run = |writes| {
+            let local = host::Local { rights: crate::widgets::Rights { hosts: vec!["localhost".to_owned()], writes }, ..host::Local::default() };
             run(
                 code.to_owned(),
-                vec!["localhost".to_owned()],
-                writes,
                 Duration::from_secs(10),
                 Arc::new(Settings::default()),
                 SkillFilter::All,
+                local,
             )
         };
         let out = run(false).await.unwrap();
@@ -547,9 +575,9 @@ mod tests {
         // A writing call in a run that doesn't allow writes is refused, whoever approved it.
         let own = Some(Arc::new(Settings::default()));
         let args = |writes: bool| ExecuteJavascriptParameters { code: "1".into(), hosts: None, timeout_seconds: None, writes: Some(writes) };
-        let out = execute(args(true), own.clone(), SkillFilter::All).await;
+        let out = execute(args(true), own.clone(), SkillFilter::All, None).await;
         assert!(out.contains("may not change data"), "{out}");
-        assert!(execute(args(false), own, SkillFilter::All).await.starts_with("ok"));
+        assert!(execute(args(false), own, SkillFilter::All, None).await.starts_with("ok"));
         let out = run_approved(json!({"hosts": 3}), settings(), SkillFilter::All).await;
         assert!(out.contains("invalid arguments"), "{out}");
     }

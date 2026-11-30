@@ -6,11 +6,14 @@ mod factory;
 mod frontend;
 mod harness;
 mod hooks;
+#[cfg(feature = "javascript")]
+mod schedules;
 mod sessions;
 mod thinking;
 mod tools;
 mod update;
 mod voice;
+mod widgets;
 
 use factory::Factory;
 use frontend::{acp, tui, web};

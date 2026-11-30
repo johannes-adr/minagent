@@ -39,6 +39,10 @@ const BUILTIN: &[(&str, &str)] = &[
     builtin!("paperless/references/recipes.md"),
     builtin!("paperless/references/automation.md"),
     builtin!("paperless/references/rest-api.md"),
+    builtin!("timers-alarms/SKILL.md"),
+    builtin!("timers-alarms/scripts/timers.js"),
+    builtin!("reminders/SKILL.md"),
+    builtin!("reminders/scripts/reminders.js"),
 ];
 
 /// Paths (below [`DIR`]) of the files of built-in skills. They are rewritten on startup, so
@@ -361,7 +365,7 @@ mod tests {
         let skills = Skills::load(&dir).unwrap();
         assert!(skills.warnings.is_empty(), "{:?}", skills.warnings);
         let names: Vec<_> = skills.skills.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["creating-skills", "paperless"]);
+        assert_eq!(names, ["creating-skills", "paperless", "reminders", "timers-alarms"]);
         for (path, _) in BUILTIN {
             assert!(dir.join(path).is_file(), "{path}");
         }
@@ -389,7 +393,7 @@ mod tests {
         let skills = Skills::load(&dir).unwrap();
         assert!(!dir.join("using-skills").exists());
         let names: Vec<_> = skills.skills.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["creating-skills", "paperless"]);
+        assert_eq!(names, ["creating-skills", "paperless", "reminders", "timers-alarms"]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

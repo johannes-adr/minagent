@@ -86,6 +86,7 @@ A device (a Raspberry Pi with a microphone, speaker and screen, say) talks to on
 - The voice comes from the agent's profile: `live` (`<connection>/<model>`), `voice` and `language`; without them the connection `default` must be an `openai` one with an API key (a base URL is used as `wss://…/live/sessions`) and the model is `gpt-live-1.1` with the voice `marin`. The live session opens with the first utterance of a connection and is closed after 10 s without an utterance; it is billed while it is open.
 - A device has a conversation of its own, in parallel to the chat and the webhook runs; it continues for `AGENT_TALK_IDLE_MINUTES` (default 5) after the last answer and is saved as a session titled `talk: <device>`.
 - Speaking while the agent works stops its task. Approvals appear as events for a touch dialog, never decided by voice.
+- Scripts can show widgets on the page (plain sanitized HTML: countdowns, clocks, buttons, an alarm beep) and call skill functions later (`schedule`); the built-in skills `timers-alarms` and `reminders` use them for timers, alarm clocks (Wecker) and reminders. Add them to the agent's `skills:`; local times use `AGENT_TIMEZONE`. Details: [docs/talk.md](docs/talk.md).
 - The page for a device is `/talk`, a full-screen kiosk page for a Raspberry Pi with a touchscreen: wake word and voice activity detection run in the browser, no login (it asks for the device token once). Setup, Chromium kiosk flags, HTTPS and hardware: [docs/talk.md](docs/talk.md). Any other WebSocket client works too.
 
 ## Skills
@@ -93,11 +94,12 @@ A device (a Raspberry Pi with a microphone, speaker and screen, say) talks to on
 Skills ([Agent Skills](https://agentskills.io/specification) format) live in `skills/<name>/`. Only names and descriptions go into the system prompt; the `use_skill` tool loads a skill's `SKILL.md`, and with `file` a further document it names. Built-in skills are embedded from [`builtin_skills/`](builtin_skills) and reinstalled on every start (edit them there, not in `skills/`):
 
 - `creating-skills`: how to write a skill.
+- `timers-alarms` and `reminders`: timers, alarm clocks and reminders on a voice device (see Voice devices). They are skill code on top of the generic `schedule` and `device` globals of `execute_javascript`; the harness knows nothing about timers.
 - `paperless`: works with a [Paperless-ngx](https://docs.paperless-ngx.com) archive through a JavaScript client. Setup: `AGENT_SECRET_PAPERLESS=<host> Token <api token>` (host without scheme and port); the host in `AGENT_JS_ALLOWED_HOSTS` skips approvals for reading. `references/consume.md` is the workflow for the built-in `paperless-consume` webhook: the agent proposes title, correspondent, type, tags, date and fields as a table and writes them in one call that you approve. Your title scheme and tag rules go into `work/paperless-conventions.md`.
 
 ## Tools
 
 - `execute` runs shell commands (asks first unless the agent runs in a container, `AGENT_ISOLATED=1`).
-- `execute_javascript` runs scripts in a sandbox (`fetch` to declared hosts, `work/` files, skill modules); calls that change data need `writes: true` and one approval. Details: [src/tools/execute_javascript/README.md](src/tools/execute_javascript/README.md). Opt out: `cargo build --no-default-features`.
+- `execute_javascript` runs scripts in a sandbox (`fetch` to declared hosts, `work/` files, skill modules); calls that change data need `writes: true` and one approval; `schedule` (call a skill function later) and `device` (output on a voice device) change only the agent itself and need none. Details: [src/tools/execute_javascript/README.md](src/tools/execute_javascript/README.md). Opt out: `cargo build --no-default-features`.
 - `view_image` shows a PNG, JPEG, GIF or WebP file to the model (needs a vision model; with Ollama e.g. `llama3.2-vision`).
 - `use_skill`, `agent` (subagents) and `ask_user`.

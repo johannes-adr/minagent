@@ -15,6 +15,17 @@ The page needs no admin login. It asks once for a **device token** and then talk
 - **Settings (the gear):** wake word model (`hey jarvis`, `alexa`, `hey mycroft`, `hey rhasspy`), sensitivity threshold with a live score, and **Unpair**.
 - **Connection:** a dot shows the state; if it is lost the page reconnects with a growing wait (1 s up to 30 s) and has a Retry button. If the server refuses the token the page returns to the pairing screen.
 
+## Widgets (timers, alarms, reminders)
+
+Scripts can show small pieces of plain HTML on the page, below the answer: a countdown, an alarm time, a reminder with a button. The server and the page do not know what they are for; timers, alarms and reminders are the built-in skills `timers-alarms` and `reminders` (list them in the agent's `skills:`), which use two globals of `execute_javascript`, `schedule` (call a skill function later, see [its README](../src/tools/execute_javascript/README.md)) and `device` (`say`, `show`, `hide`, `list`).
+
+- The page sanitizes the HTML with a small whitelist (`div p span h1-h3 ul ol li strong em br time button`; the attributes `data-countdown`, `data-clock`, `datetime`, `data-action`): no scripts, styles, links or event handlers. Everything is inserted unstyled and gets neutral CSS.
+- Three generic conventions give it life: `<time data-countdown="ISO or epoch ms">` counts down (`mm:ss`, `h:mm:ss`) with the server's clock (every `widget` message carries `now`, so a Pi with a wrong clock still counts right); `<time data-clock="ISO">` shows `HH:MM` (with the weekday if it is not today); `<button data-action="x">` sends `widget_event` to the server, which calls the function the widget's `on` names for `x`.
+- A widget with `alarm: true` makes the page play a looping beep (WebAudio, no file) until the widget is removed or replaced. The page needs the autoplay flag of the setup below, or a touch, to be allowed to make sound.
+- `device.say(text)` has the live voice say it if a live session is open (it is closed after 10 s without an utterance), otherwise the page shows it as a note. The widgets are the reliable part of an alarm.
+- Widgets are kept in the server's memory per device and sent again after a reconnect; a server restart forgets them, the scheduled jobs (`schedules/` next to the settings file) stay.
+- The times scripts give as local times use `AGENT_TIMEZONE` (an IANA name, default the system's), and every task the voice hands to the agent starts with the current local time, because the model can not know it.
+
 ## Pairing
 
 1. In the admin UI open **Devices** (🎙), create a device for an agent and copy its token (it is shown once).
