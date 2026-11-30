@@ -31,7 +31,7 @@ pub const RATE: u32 = 24_000;
 /// Used when the profile names no model.
 pub const MODEL: &str = "gpt-live-1.1";
 pub const VOICE: &str = "marin";
-pub const GEMINI_VOICE: &str = "Puck";
+pub const GEMINI_VOICE: &str = "Kore";
 /// Gemini Live (the key goes in the `x-goog-api-key` header, not in the address).
 pub const GEMINI_URL: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 /// The model behind the live voice that decides when to call `ask_agent`.
@@ -126,6 +126,8 @@ pub enum LiveEvent {
 /// [`open`] returned with it. Dropping it ends the connection.
 pub struct Live {
     backend: Backend,
+    /// Gemini only: the function is declared non-blocking, so the model keeps talking while the agent works.
+    non_blocking: bool,
     commands: mpsc::UnboundedSender<Value>,
     task: JoinHandle<()>,
 }
@@ -212,8 +214,25 @@ fn update_event(config: &LiveConfig, instructions: &str) -> Value {
     })
 }
 
+/// Whether a Gemini model takes non-blocking function calls (`gemini-3.1-flash-live-preview` does not).
+fn gemini_non_blocking(model: &str) -> bool {
+    model.starts_with("gemini-3.8") || model.starts_with("gemini-2.5")
+}
+
 /// Gemini Live's `setup`: the same role as [`start_event`].
 fn setup_event(config: &LiveConfig, instructions: &str) -> Value {
+    let mut declaration = json!({
+        "name": ASK_AGENT,
+        "description": "Gives a task to the assistant, which has the user's data and tools, and returns its answer.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"task": {"type": "STRING", "description": "The complete task in the user's words."}},
+            "required": ["task"],
+        },
+    });
+    if gemini_non_blocking(&config.model) {
+        declaration["behavior"] = json!("NON_BLOCKING");
+    }
     json!({"setup": {
         "model": format!("models/{}", config.model),
         "generationConfig": {
@@ -221,15 +240,7 @@ fn setup_event(config: &LiveConfig, instructions: &str) -> Value {
             "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": config.voice}}},
         },
         "systemInstruction": {"parts": [{"text": instructions}]},
-        "tools": [{"functionDeclarations": [{
-            "name": ASK_AGENT,
-            "description": "Gives a task to the assistant, which has the user's data and tools, and returns its answer.",
-            "parameters": {
-                "type": "OBJECT",
-                "properties": {"task": {"type": "STRING", "description": "The complete task in the user's words."}},
-                "required": ["task"],
-            },
-        }]}],
+        "tools": [{"functionDeclarations": [declaration]}],
         "inputAudioTranscription": {},
         "outputAudioTranscription": {},
     }})
@@ -291,7 +302,8 @@ pub async fn open(config: &LiveConfig, instructions: &str) -> Result<(Live, mpsc
     let (commands, outgoing) = mpsc::unbounded_channel();
     let (events_tx, events) = mpsc::unbounded_channel();
     let task = tokio::spawn(pump(config.backend, socket, outgoing, events_tx));
-    Ok((Live { backend: config.backend, commands, task }, events))
+    let non_blocking = config.backend == Backend::Gemini && gemini_non_blocking(&config.model);
+    Ok((Live { backend: config.backend, non_blocking, commands, task }, events))
 }
 
 fn error_text(event: &Value) -> String {
@@ -455,7 +467,9 @@ impl Live {
     /// The agent's answer to a delegated task; the model speaks it.
     pub fn result(&self, call_id: &str, output: &str) -> Result<(), String> {
         if self.backend == Backend::Gemini {
-            return self.send(json!({"toolResponse": {"functionResponses": [{"id": call_id, "name": ASK_AGENT, "response": {"output": output}}]}}));
+            // A non-blocking call says how the answer is told: at once, even over the model's own speech.
+            let response = if self.non_blocking { json!({"result": output, "scheduling": "INTERRUPT"}) } else { json!({"output": output}) };
+            return self.send(json!({"toolResponse": {"functionResponses": [{"id": call_id, "name": ASK_AGENT, "response": response}]}}));
         }
         let item = if self.backend == Backend::Live { "response.item.create" } else { "conversation.item.create" };
         self.send(json!({
@@ -627,7 +641,7 @@ mod tests {
 
     fn realtime_live() -> (Live, mpsc::UnboundedReceiver<Value>) {
         let (commands, sent) = mpsc::unbounded_channel();
-        (Live { backend: Backend::Realtime, commands, task: tokio::spawn(async {}) }, sent)
+        (Live { backend: Backend::Realtime, non_blocking: false, commands, task: tokio::spawn(async {}) }, sent)
     }
 
     #[test]
@@ -695,7 +709,7 @@ mod tests {
     #[tokio::test]
     async fn gemini_commands_use_realtime_input_and_tool_response() {
         let (commands, mut sent) = mpsc::unbounded_channel();
-        let live = Live { backend: Backend::Gemini, commands, task: tokio::spawn(async {}) };
+        let live = Live { backend: Backend::Gemini, non_blocking: false, commands, task: tokio::spawn(async {}) };
         live.audio(&[5, 6]).unwrap();
         let audio = sent.recv().await.unwrap();
         assert_eq!(audio["realtimeInput"]["audio"]["mimeType"], "audio/pcm;rate=24000");
@@ -707,6 +721,26 @@ mod tests {
         );
         live.instruct("stop").unwrap();
         assert!(sent.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_gemini_model_with_async_calls_declares_the_function_non_blocking() {
+        assert!(gemini_non_blocking("gemini-3.8-live") && gemini_non_blocking("gemini-3.8-live-extended-thinking"));
+        assert!(!gemini_non_blocking("gemini-3.1-flash-live-preview"));
+        let mut config = config("ws://x".into());
+        config.backend = Backend::Gemini;
+        config.model = "gemini-3.8-live".into();
+        let declaration = &setup_event(&config, "x")["setup"]["tools"][0]["functionDeclarations"][0];
+        assert_eq!(declaration["behavior"], "NON_BLOCKING");
+        config.model = "gemini-3.1-flash-live-preview".into();
+        assert!(setup_event(&config, "x")["setup"]["tools"][0]["functionDeclarations"][0].get("behavior").is_none());
+        let (commands, mut sent) = mpsc::unbounded_channel();
+        let live = Live { backend: Backend::Gemini, non_blocking: true, commands, task: tokio::spawn(async {}) };
+        live.result("f1", "Drei.").unwrap();
+        assert_eq!(
+            sent.recv().await.unwrap()["toolResponse"]["functionResponses"][0]["response"],
+            json!({"result": "Drei.", "scheduling": "INTERRUPT"})
+        );
     }
 
     #[tokio::test]
