@@ -6,6 +6,7 @@
 //! and `config.json` are not put into the process environment, so child processes don't
 //! inherit them.
 
+use crate::connections::{self, Connection, Connections, DEFAULT, Kind, ModelRef};
 #[cfg(feature = "javascript")]
 use crate::tools::execute_javascript::{Secret, Settings};
 use rig_core::DynModel;
@@ -95,6 +96,18 @@ pub const VARS: &[Var] = &[
         doc: "Ollama token, only for authenticated/proxied daemons",
     },
     Var {
+        name: "AGENT_MAX_PARALLEL",
+        kind: "number",
+        example: "",
+        doc: "Web UI: how many conversations (the chat and webhook runs) may work at the same time; empty means 4. More are queued; the chat always keeps a slot free for itself. Applied when the program starts",
+    },
+    Var {
+        name: "AGENT_TALK_IDLE_MINUTES",
+        kind: "number",
+        example: "",
+        doc: "Voice devices (/api/talk): how many minutes a spoken conversation continues after the last answer; then the next utterance starts a new session. Empty means 5",
+    },
+    Var {
         name: "AGENT_TOOLS",
         kind: "tools",
         example: "",
@@ -148,9 +161,27 @@ pub enum Backend {
     OpenAI,
 }
 
+impl Backend {
+    fn kind(&self) -> Kind {
+        match self {
+            Self::Ollama => Kind::Ollama,
+            Self::Anthropic => Kind::Anthropic,
+            Self::OpenAI => Kind::OpenAI,
+        }
+    }
+}
+
+/// Conversations that may work at the same time unless `AGENT_MAX_PARALLEL` says otherwise.
+pub const DEFAULT_MAX_PARALLEL: usize = 4;
+
+/// Minutes a spoken conversation continues unless `AGENT_TALK_IDLE_MINUTES` says otherwise.
+pub const DEFAULT_TALK_IDLE_MINUTES: u64 = 5;
+
 #[derive(Clone)]
 pub struct Config {
     values: HashMap<String, String>,
+    /// The named connections of `connections.json` (see [`crate::connections`]).
+    connections: Connections,
     /// The names the settings file sets, and those the environment (or `.env`) sets.
     from_file: HashSet<String>,
     from_env: HashSet<String>,
@@ -227,10 +258,11 @@ impl Config {
     }
 
     pub fn load_from(path: &Path) -> Result<Self, String> {
-        Self::layered(read_file(path)?)
+        let connections = Connections::load(&connections::path_for(path))?;
+        Self::layered(read_file(path)?, connections)
     }
 
-    fn layered(file: BTreeMap<String, String>) -> Result<Self, String> {
+    fn layered(file: BTreeMap<String, String>, connections: Connections) -> Result<Self, String> {
         let mut values = HashMap::new();
         if Path::new(".env").exists() {
             let items = dotenvy::from_path_iter(".env").map_err(|e| e.to_string())?;
@@ -253,6 +285,7 @@ impl Config {
         values.extend(file);
         Ok(Config {
             values,
+            connections,
             from_file,
             from_env,
         })
@@ -277,7 +310,8 @@ impl Config {
                 _ => return Err(format!("{name} must be a string or null")),
             }
         }
-        let config = Self::layered(file.clone())?;
+        let connections = Connections::load(&connections::path_for(path))?;
+        let config = Self::layered(file.clone(), connections)?;
         config.validate()?;
         write_file(path, &file)?;
         Ok(config)
@@ -287,6 +321,7 @@ impl Config {
     pub fn validate(&self) -> Result<(), String> {
         self.backend()?;
         self.context_window()?;
+        self.max_parallel()?;
         if let Some(tools) = self.tools() {
             crate::harness::validate_tools(&tools).map_err(|e| format!("AGENT_TOOLS: {e}"))?;
         }
@@ -300,7 +335,7 @@ impl Config {
         let mut problems = Vec::new();
         if let Err(e) = self.validate() {
             problems.push(e);
-        } else if let Err(e) = self.model() {
+        } else if let Err(e) = self.model_for(&ModelRef::default()) {
             problems.push(e);
         }
         problems
@@ -401,6 +436,28 @@ impl Config {
         }
     }
 
+    /// How many conversations may work at once (`AGENT_MAX_PARALLEL`).
+    pub fn max_parallel(&self) -> Result<usize, String> {
+        let Some(value) = self.get("AGENT_MAX_PARALLEL") else {
+            return Ok(DEFAULT_MAX_PARALLEL);
+        };
+        match value.trim().parse::<usize>() {
+            Ok(n) if n > 0 => Ok(n),
+            _ => Err(format!("AGENT_MAX_PARALLEL must be a number of conversations, e.g. 4, not {value:?}")),
+        }
+    }
+
+    /// How long a spoken conversation continues after its last answer (`AGENT_TALK_IDLE_MINUTES`).
+    pub fn talk_idle(&self) -> Result<std::time::Duration, String> {
+        let Some(value) = self.get("AGENT_TALK_IDLE_MINUTES") else {
+            return Ok(std::time::Duration::from_secs(DEFAULT_TALK_IDLE_MINUTES * 60));
+        };
+        match value.trim().parse::<u64>() {
+            Ok(minutes) if minutes > 0 => Ok(std::time::Duration::from_secs(minutes * 60)),
+            _ => Err(format!("AGENT_TALK_IDLE_MINUTES must be a number of minutes, e.g. 5, not {value:?}")),
+        }
+    }
+
     /// A comma-separated list of hosts, trimmed and lowercase.
     #[cfg(feature = "javascript")]
     fn hosts(&self, name: &str) -> Vec<String> {
@@ -442,6 +499,7 @@ impl Config {
                     .as_deref(),
                 Some("1" | "true" | "yes")
             ),
+            ask_writes: false,
             secrets,
         })
     }
@@ -471,51 +529,93 @@ impl Config {
         ))
     }
 
-    /// The completion model for the configured backend; fails without its API key.
-    pub fn model(&self) -> Result<DynModel<Completion>, String> {
-        match self.backend()? {
-            Backend::OpenAI => self.required("OPENAI_API_KEY")?,
-            Backend::Anthropic => self.required("ANTHROPIC_API_KEY")?,
-            Backend::Ollama => "",
+    /// The connection `name`: the implicit `default` made of the settings, or a named one.
+    pub fn connection(&self, name: &str) -> Result<Connection, String> {
+        if name != DEFAULT {
+            return self.connections.get(name).cloned().ok_or_else(|| {
+                let known: Vec<&str> = std::iter::once(DEFAULT).chain(self.connections.names()).collect();
+                format!("unknown connection {name:?}; available: {}", known.join(", "))
+            });
+        }
+        let kind = self.backend()?.kind();
+        let (key, url) = match kind {
+            Kind::OpenAI => ("OPENAI_API_KEY", "OPENAI_BASE_URL"),
+            Kind::Anthropic => ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"),
+            Kind::Ollama => ("OLLAMA_API_KEY", "OLLAMA_API_BASE_URL"),
         };
-        self.model_unchecked()
+        Ok(Connection {
+            kind,
+            base_url: self.get(url).map(str::to_owned),
+            api_key: self.get(key).map(str::to_owned),
+        })
     }
 
-    /// Like [`Config::model`], but with an empty API key where one is missing, so that the
+    /// The completion model `model` refers to; fails without the connection's API key.
+    pub fn model_for(&self, model: &ModelRef) -> Result<DynModel<Completion>, String> {
+        let connection = self.connection(&model.connection)?;
+        match (model.connection.as_str(), connection.kind) {
+            (DEFAULT, Kind::OpenAI) => drop(self.required("OPENAI_API_KEY")?),
+            (DEFAULT, Kind::Anthropic) => drop(self.required("ANTHROPIC_API_KEY")?),
+            (name, kind) if kind.needs_key() && connection.api_key.is_none() => {
+                return Err(format!("the connection {name} has no API key"));
+            }
+            _ => {}
+        }
+        self.model_for_unchecked(model)
+    }
+
+    /// Like [`Config::model_for`], but with an empty API key where one is missing, so that the
     /// web UI can start and the key can be entered on its settings page. Requests to the
     /// provider then fail with its own error.
-    pub fn model_unchecked(&self) -> Result<DynModel<Completion>, String> {
-        let backend = self.backend()?;
-        let model = |default: &str| self.get("LLM_MODEL").unwrap_or(default).to_owned();
-        let key = |name: &str| self.get(name).unwrap_or_default().to_owned();
-        Ok(match backend {
-            Backend::OpenAI => {
-                let mut c = OpenAIConfig::new(key("OPENAI_API_KEY"));
-                if let Some(url) = self.get("OPENAI_BASE_URL") {
-                    c = c.with_base_url(url);
-                }
-                c.client().completion(model(openai::GPT_5_5)).into()
+    pub fn model_for_unchecked(&self, model: &ModelRef) -> Result<DynModel<Completion>, String> {
+        let connection = self.connection(&model.connection)?;
+        let name = model
+            .model
+            .clone()
+            .or_else(|| (model.connection == DEFAULT).then(|| self.get("LLM_MODEL").map(str::to_owned)).flatten())
+            .unwrap_or_else(|| default_model(connection.kind).to_owned());
+        Ok(build_model(&connection, &name))
+    }
+}
+
+/// The model a connection of `kind` uses when none is named.
+fn default_model(kind: Kind) -> &'static str {
+    match kind {
+        Kind::OpenAI => openai::GPT_5_5,
+        Kind::Anthropic => anthropic::CLAUDE_SONNET_5_5,
+        Kind::Ollama => ollama::QWEN3,
+    }
+}
+
+/// The completion model `model` on `connection`.
+fn build_model(connection: &Connection, model: &str) -> DynModel<Completion> {
+    let key = connection.api_key.clone().unwrap_or_default();
+    let url = connection.base_url.as_deref();
+    match connection.kind {
+        Kind::OpenAI => {
+            let mut c = OpenAIConfig::new(key);
+            if let Some(url) = url {
+                c = c.with_base_url(url);
             }
-            Backend::Anthropic => {
-                let mut c = AnthropicConfig::new(key("ANTHROPIC_API_KEY"));
-                if let Some(url) = self.get("ANTHROPIC_BASE_URL") {
-                    c = c.with_base_url(url);
-                }
-                c.client()
-                    .completion(model(anthropic::CLAUDE_SONNET_5_5))
-                    .into()
+            c.client().completion(model).into()
+        }
+        Kind::Anthropic => {
+            let mut c = AnthropicConfig::new(key);
+            if let Some(url) = url {
+                c = c.with_base_url(url);
             }
-            Backend::Ollama => {
-                let mut c = OllamaConfig::new();
-                if let Some(url) = self.get("OLLAMA_API_BASE_URL") {
-                    c = c.with_base_url(url);
-                }
-                if let Some(key) = self.get("OLLAMA_API_KEY") {
-                    c = c.with_api_key(key);
-                }
-                c.client().completion(model(ollama::QWEN3)).into()
+            c.client().completion(model).into()
+        }
+        Kind::Ollama => {
+            let mut c = OllamaConfig::new();
+            if let Some(url) = url {
+                c = c.with_base_url(url);
             }
-        })
+            if let Some(key) = &connection.api_key {
+                c = c.with_api_key(key);
+            }
+            c.client().completion(model).into()
+        }
     }
 }
 
@@ -529,6 +629,7 @@ mod tests {
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
+            connections: Connections::default(),
             from_file: HashSet::new(),
             from_env: HashSet::new(),
         }
@@ -628,11 +729,11 @@ mod tests {
     #[test]
     fn missing_api_key_is_an_error() {
         let err = config(&[("LLM_BACKEND", "anthropic")])
-            .model()
+            .model_for(&ModelRef::default())
             .err()
             .unwrap();
         assert!(err.contains("ANTHROPIC_API_KEY"), "{err}");
-        let err = config(&[("OPENAI_API_KEY", "")]).model().err().unwrap();
+        let err = config(&[("OPENAI_API_KEY", "")]).model_for(&ModelRef::default()).err().unwrap();
         assert!(err.contains("OPENAI_API_KEY"), "{err}");
     }
 
@@ -654,7 +755,7 @@ mod tests {
 
     #[test]
     fn ollama_needs_no_key() {
-        assert!(config(&[("LLM_BACKEND", "ollama")]).model().is_ok());
+        assert!(config(&[("LLM_BACKEND", "ollama")]).model_for(&ModelRef::default()).is_ok());
     }
 
     fn temp_file(name: &str) -> PathBuf {
@@ -703,6 +804,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
+    #[cfg(feature = "javascript")]
     #[test]
     fn secrets_are_never_listed_with_their_value() {
         let path = temp_file("secrets");
@@ -733,10 +835,78 @@ mod tests {
     }
 
     #[test]
+    fn max_parallel_defaults_to_four() {
+        assert_eq!(config(&[]).talk_idle(), Ok(std::time::Duration::from_secs(300)));
+        assert_eq!(config(&[("AGENT_TALK_IDLE_MINUTES", "2")]).talk_idle(), Ok(std::time::Duration::from_secs(120)));
+        assert!(config(&[("AGENT_TALK_IDLE_MINUTES", "0")]).talk_idle().is_err());
+        assert_eq!(config(&[]).max_parallel(), Ok(DEFAULT_MAX_PARALLEL));
+        assert_eq!(config(&[("AGENT_MAX_PARALLEL", " 2 ")]).max_parallel(), Ok(2));
+        for bad in ["0", "many", "-1"] {
+            assert!(config(&[("AGENT_MAX_PARALLEL", bad)]).max_parallel().is_err(), "{bad}");
+        }
+    }
+
+    /// The settings of a config in a directory with this `connections.json`.
+    fn with_connections(name: &str, pairs: &[(&str, &str)], connections: &str) -> Config {
+        let path = temp_file(name);
+        std::fs::write(connections::path_for(&path), connections).unwrap();
+        let mut config = Config::load_from(&path).unwrap();
+        config.values.extend(pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        config
+    }
+
+    const CONNECTIONS: &str = r#"{"connections": {
+        "openai": {"kind": "openai", "api_key": "sk-x"},
+        "keyless": {"kind": "anthropic"},
+        "local": {"kind": "ollama", "base_url": "http://gpu:11434"}}}"#;
+
+    #[test]
+    fn the_settings_are_the_implicit_default_connection() {
+        let plain = config(&[("LLM_BACKEND", "ollama"), ("OLLAMA_API_BASE_URL", "http://h:1")]);
+        let default = plain.connection(DEFAULT).unwrap();
+        assert_eq!((default.kind, default.base_url.as_deref(), default.api_key), (Kind::Ollama, Some("http://h:1"), None));
+        let keyed = config(&[("OPENAI_API_KEY", "sk-d")]).connection(DEFAULT).unwrap();
+        assert_eq!((keyed.kind, keyed.api_key.as_deref()), (Kind::OpenAI, Some("sk-d")));
+        // Existing setups keep working: the default reference is the configured backend and model.
+        assert!(plain.model_for(&ModelRef::default()).is_ok());
+        assert!(config(&[("LLM_BACKEND", "gemini")]).connection(DEFAULT).is_err());
+    }
+
+    #[test]
+    fn named_connections_give_their_own_models() {
+        // The configured backend has no key; the named connections don't need it.
+        let config = with_connections("named", &[("LLM_BACKEND", "anthropic")], CONNECTIONS);
+        let refer = |text: &str| ModelRef::parse(text).unwrap();
+        assert!(config.model_for(&refer("openai/gpt-5.5-mini")).is_ok());
+        assert!(config.model_for(&refer("openai")).is_ok()); // the connection's default model
+        assert!(config.model_for(&refer("local/llama3")).is_ok()); // Ollama needs no key
+        assert!(config.model_for(&refer("default")).is_err());
+        let err = config.model_for(&refer("keyless/x")).err().unwrap();
+        assert!(err.contains("keyless") && err.contains("API key"), "{err}");
+        let err = config.model_for(&refer("nope/x")).err().unwrap();
+        assert!(err.contains("unknown connection") && err.contains("available: default, keyless"), "{err}");
+        // Unchecked models exist without a key, for the web UI.
+        assert!(config.model_for_unchecked(&refer("keyless/x")).is_ok());
+        assert_eq!(config.connections.names().collect::<Vec<_>>(), ["keyless", "local", "openai"]);
+    }
+
+    #[test]
+    fn connections_never_appear_in_the_settings_listing() {
+        let config = with_connections("hidden", &[], CONNECTIONS);
+        let listed = Value::Array(config.entries()).to_string();
+        assert!(!listed.contains("sk-x"), "{listed}");
+        // A connections file that doesn't parse is an error for loading and saving settings.
+        let path = temp_file("broken");
+        std::fs::write(connections::path_for(&path), "{").unwrap();
+        assert!(Config::load_from(&path).is_err());
+        assert!(Config::save_changes(&path, json!({"LLM_MODEL": "m"}).as_object().unwrap()).is_err());
+    }
+
+    #[test]
     fn a_missing_key_is_a_problem_but_not_an_invalid_config() {
         let config = config(&[("LLM_BACKEND", "anthropic")]);
         assert!(config.validate().is_ok());
         assert_eq!(config.problems().len(), 1);
-        assert!(config.model_unchecked().is_ok());
+        assert!(config.model_for_unchecked(&ModelRef::default()).is_ok());
     }
 }

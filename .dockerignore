@@ -6,3 +6,5 @@ web/dist
 config.json
 hooks.json
 auth.json
+connections.json
+devices.json

@@ -20,10 +20,11 @@ export const chat = $state({
   thinking: null,
   tools: null, // {available, enabled, default, custom}
   skills: null, // {available: [{name, description}], disabled, default, custom}
+  agents: null, // {available: [{name, description}], current, warnings}
   sessions: [],
   approvals: [], // webhook runs waiting for the user: {session, hook, time, message, title, hosts, code}
   current: null,
-  running: null, // the webhook run that works right now (session id)
+  running: [], // the webhook runs that work right now (session ids)
   view: null, // {id, running}: another session shown read-only while the agent works
   drawer: false,
 });
@@ -153,6 +154,9 @@ function handle(event) {
     case "skills":
       chat.skills = event;
       break;
+    case "agents":
+      chat.agents = event;
+      break;
     case "session":
       // Another session is shown: start its transcript over.
       resetTranscript();
@@ -218,7 +222,7 @@ async function busyAware(promise) {
 // ---- Looking at a session without opening it ----
 // Opening a session waits for the agent. Looking at one does not: it is read-only, shows a
 // webhook run that works right now as it goes, and the open session comes back on leaving.
-const SKIPPED = ["status", "context", "thinking", "tools", "skills", "session", "sessions"];
+const SKIPPED = ["status", "context", "thinking", "tools", "skills", "agents", "session", "sessions"];
 let watching = null; // timer that refreshes a running session
 let shown = ""; // the transcript last shown, to repaint only when it changed
 
@@ -262,7 +266,7 @@ export async function openSession(id) {
   if (id === chat.current) {
     leaveView();
     chat.drawer = false;
-  } else if (chat.busy || id === chat.running) {
+  } else if (chat.busy || chat.running.includes(id)) {
     if (await view(id)) chat.drawer = false;
   } else {
     // Not looked at any more: the stream's events count again.
@@ -273,9 +277,11 @@ export async function openSession(id) {
     else if (wasViewing) connect();
   }
 }
-export async function newSession() {
+/** Starts a new chat; with `agent` it talks to that agent, else to the default one. */
+export async function newSession(agent) {
   if (chat.view) leaveView();
-  if (await busyAware(post("/session", {}))) chat.drawer = false;
+  const body = typeof agent === "string" ? { agent } : {};
+  if (await busyAware(post("/session", body))) chat.drawer = false;
 }
 export async function deleteSession(id) {
   if (confirm("Delete this session?")) await busyAware(post("/session/delete", { id }));

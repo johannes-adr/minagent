@@ -1,0 +1,29 @@
+import { describe, expect, it } from "vitest";
+import { defaults, load, sanitize, save } from "./settings.js";
+
+const memory = (initial = {}) => {
+  const data = { ...initial };
+  return { getItem: (k) => data[k] ?? null, setItem: (k, v) => (data[k] = v), data };
+};
+
+describe("settings", () => {
+  it("has hey_jarvis as the default model", () => {
+    expect(defaults().model).toBe("hey_jarvis");
+    expect(load(memory()).token).toBe("");
+  });
+
+  it("keeps what was saved, trims the token and ignores bad values", () => {
+    const storage = memory();
+    expect(save({ token: "  abc ", model: "alexa", threshold: 0.7, bargeIn: false }, storage)).toBe(true);
+    expect(load(storage)).toEqual({ token: "abc", model: "alexa", threshold: 0.7, bargeIn: false });
+    expect(sanitize({ model: "nope", threshold: "x" })).toEqual(defaults());
+    expect(sanitize({ threshold: 5 }).threshold).toBe(0.95);
+  });
+
+  it("survives broken or missing storage", () => {
+    expect(load(memory({ talk: "{not json" }))).toEqual(defaults());
+    const throwing = { getItem() { throw new Error("blocked"); }, setItem() { throw new Error("blocked"); } };
+    expect(load(throwing)).toEqual(defaults());
+    expect(save({ token: "x" }, throwing)).toBe(false);
+  });
+});

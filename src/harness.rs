@@ -92,6 +92,29 @@ pub fn validate_tools(names: &[String]) -> Result<(), String> {
     }
 }
 
+/// The agent profiles a conversation can start subagents as (see the `agent` tool).
+#[derive(Clone)]
+pub struct Directory {
+    /// Name and description of each agent, as listed in the system prompt.
+    pub entries: Vec<(String, String)>,
+    /// Makes the [`Setup`] of the agent called so.
+    pub resolve: Arc<dyn Fn(&str) -> Result<Setup, String> + Send + Sync>,
+}
+
+/// Everything a conversation with an agent is made of.
+#[derive(Clone)]
+pub struct Setup {
+    pub model: DynModel<Completion>,
+    /// The system prompt before the tools add their sentences.
+    pub preamble: String,
+    /// The tools and skills it has by default.
+    pub tools: Toolset,
+    /// The context window the configuration sets for this model, if it does.
+    pub window: Option<u64>,
+    /// Whether the model is the configured one (the thinking levels belong to that one).
+    pub configured_model: bool,
+}
+
 /// The tools an agent may have (all of them, or only those named) and, for a run that
 /// needs it, its own `execute_javascript` settings instead of the configured ones.
 #[derive(Clone, Default)]
@@ -101,6 +124,8 @@ pub struct Toolset {
     skills: SkillFilter,
     #[cfg(feature = "javascript")]
     js: Option<Arc<crate::tools::execute_javascript::Settings>>,
+    /// The agent profiles subagents can be started as.
+    agents: Option<Arc<Directory>>,
 }
 
 // Not derived: the JavaScript settings hold secrets.
@@ -128,6 +153,12 @@ impl Toolset {
         }
     }
 
+    /// The same, with the tools in `names` (`None`: all) instead.
+    pub fn with_names(mut self, names: Option<Vec<String>>) -> Self {
+        self.names = names.map(Arc::new);
+        self
+    }
+
     /// Lets the agents use only the skills `filter` allows.
     pub fn with_skills(mut self, filter: SkillFilter) -> Self {
         self.skills = filter;
@@ -136,6 +167,16 @@ impl Toolset {
 
     pub fn skills(&self) -> &SkillFilter {
         &self.skills
+    }
+
+    /// Lets the agents start subagents as the profiles in `agents`.
+    pub fn with_agents(mut self, agents: Option<Arc<Directory>>) -> Self {
+        self.agents = agents;
+        self
+    }
+
+    pub fn agents(&self) -> Option<&Arc<Directory>> {
+        self.agents.as_ref()
     }
 
     /// Runs `execute_javascript` under `settings` and refuses hosts they don't allow.
@@ -151,6 +192,11 @@ impl Toolset {
             .is_none_or(|names| names.iter().any(|n| n == name))
     }
 
+    /// The tools named, `None` when all are enabled.
+    pub fn listed(&self) -> Option<Vec<String>> {
+        self.names.as_deref().cloned()
+    }
+
     /// The names of the enabled tools.
     pub fn names(&self) -> Vec<String> {
         tool_names()
@@ -158,6 +204,25 @@ impl Toolset {
             .filter(|name| self.allows(name))
             .map(str::to_owned)
             .collect()
+    }
+
+    /// What a subagent of this kind may have when `caller` starts it: only tools and skills
+    /// both allow, and the caller's own script settings (a webhook run's hosts) where it has any.
+    pub fn within(&self, caller: &Toolset) -> Toolset {
+        let names = match (&self.names, &caller.names) {
+            (Some(a), Some(b)) => Some(a.iter().filter(|n| b.contains(n)).cloned().collect()),
+            (Some(names), None) | (None, Some(names)) => Some((**names).clone()),
+            (None, None) => None,
+        };
+        #[cfg(feature = "javascript")]
+        let js = caller.js.clone().or_else(|| self.js.clone());
+        Toolset {
+            names: names.map(Arc::new),
+            skills: self.skills.both(&caller.skills),
+            #[cfg(feature = "javascript")]
+            js,
+            agents: None,
+        }
     }
 }
 
@@ -544,7 +609,7 @@ pub struct Session {
     preamble: String,
     /// The tools the configuration enables, and the ones this conversation uses instead.
     default_tools: Toolset,
-    tools_override: Option<Toolset>,
+    tools_override: Option<Vec<String>>,
     /// The skills this conversation may not use, instead of the configured ones.
     skills_override: Option<SkillFilter>,
     history: Vec<Message>,
@@ -559,17 +624,29 @@ pub struct Session {
 }
 
 impl Session {
+    #[cfg(test)]
     pub fn new(model: DynModel<Completion>, preamble: &str, frontend: Arc<dyn Frontend>) -> Self {
-        let enabled = Toolset::default();
-        Self {
-            context_window: catalog_context_window(&model),
-            agent: main_agent(model.clone(), preamble, frontend.clone(), &enabled),
+        let setup = Setup {
             model,
             preamble: preamble.to_owned(),
-            default_tools: enabled,
+            tools: Toolset::default(),
+            window: None,
+            configured_model: true,
+        };
+        Self::from_setup(setup, frontend)
+    }
+
+    /// A new conversation with the agent `setup` describes.
+    pub fn from_setup(setup: Setup, frontend: Arc<dyn Frontend>) -> Self {
+        Self {
+            context_window: setup.window.or(catalog_context_window(&setup.model)),
+            agent: main_agent(setup.model.clone(), &setup.preamble, frontend.clone(), &setup.tools),
+            model: setup.model,
+            preamble: setup.preamble,
+            default_tools: setup.tools,
             tools_override: None,
             skills_override: None,
-            window_override: None,
+            window_override: setup.window,
             history: Vec::new(),
             frontend,
             think: None,
@@ -584,32 +661,35 @@ impl Session {
     }
 
     /// Uses `tokens` as the model's context window instead of the catalog's, if given.
+    #[cfg(test)]
     pub fn with_context_window(mut self, tokens: Option<u64>) -> Self {
         self.window_override = tokens;
-        self.context_window = tokens.or(self.context_window);
+        self.context_window = tokens.or(catalog_context_window(&self.model));
         self
     }
 
     /// Restricts the agent to the tools in `names`; `None` enables all.
+    #[cfg(test)]
     pub fn with_tools(mut self, names: Option<Vec<String>>) -> Self {
-        self.default_tools = Toolset::only(names);
+        self.default_tools = self.default_tools.with_names(names);
         self.rebuild();
         self
     }
 
     /// The skills in `names` are switched off, unless a conversation chooses otherwise.
+    #[cfg(test)]
     pub fn with_disabled_skills(mut self, names: Vec<String>) -> Self {
         self.default_tools = self.default_tools.with_skills(SkillFilter::disabled(names));
         self.rebuild();
         self
     }
 
-    /// The tools and skills this conversation has: its own choice, else the configured ones.
+    /// The tools and skills this conversation has: its own choice, else the agent's.
     pub fn enabled_tools(&self) -> Toolset {
-        let tools = self
-            .tools_override
-            .clone()
-            .unwrap_or_else(|| self.default_tools.clone());
+        let tools = match &self.tools_override {
+            Some(names) => self.default_tools.clone().with_names(Some(names.clone())),
+            None => self.default_tools.clone(),
+        };
         let skills = self
             .skills_override
             .clone()
@@ -625,49 +705,19 @@ impl Session {
 
     /// Gives this conversation its own set of tools; `None` goes back to the configured ones.
     pub fn set_tools(&mut self, names: Option<Vec<String>>) {
-        self.tools_override = names.map(|names| Toolset::only(Some(names)));
+        self.tools_override = names;
         self.rebuild();
     }
 
-    /// Applies a changed configuration: the model, its context window and the configured
-    /// tools. The conversation continues with the new agent.
-    pub fn reconfigure(
-        &mut self,
-        model: DynModel<Completion>,
-        window: Option<u64>,
-        tools: Option<Vec<String>>,
-        disabled_skills: Vec<String>,
-    ) {
-        self.context_window = window.or(catalog_context_window(&model));
-        self.window_override = window;
-        self.model = model;
-        self.default_tools = Toolset::only(tools).with_skills(SkillFilter::disabled(disabled_skills));
-        self.rebuild();
-    }
-
-    /// A new conversation on the same model with `tools` and `frontend`, for a run that
-    /// has nobody at the keyboard. `note` is added to the system prompt.
-    pub fn fork(&self, frontend: Arc<dyn Frontend>, tools: Toolset, note: &str) -> Session {
-        let preamble = format!("{}\n\n{note}", self.preamble);
-        Session {
-            agent: main_agent(self.model.clone(), &preamble, frontend.clone(), &tools),
-            model: self.model.clone(),
-            preamble,
-            default_tools: tools,
-            tools_override: None,
-            skills_override: None,
-            history: Vec::new(),
-            frontend,
-            window_override: self.window_override,
-            context_window: self.context_window,
-            think: None,
-            running: None,
-        }
-    }
-
-    /// Rebuilds the agent with the same settings, e.g. so that its system prompt lists
-    /// skills that were added or changed.
-    pub fn refresh(&mut self) {
+    /// Applies a changed configuration or agent profile: the model, its context window, the
+    /// system prompt and the default tools. The conversation continues with the new agent and
+    /// keeps its own choice of tools and skills.
+    pub fn reconfigure(&mut self, setup: Setup) {
+        self.context_window = setup.window.or(catalog_context_window(&setup.model));
+        self.window_override = setup.window;
+        self.model = setup.model;
+        self.preamble = setup.preamble;
+        self.default_tools = setup.tools;
         self.rebuild();
     }
 

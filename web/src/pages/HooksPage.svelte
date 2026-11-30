@@ -110,7 +110,7 @@
     {/if}
     <p class="help">
       A hook lets an outside service start the agent with <code>POST /hooks/&lt;name&gt;</code>. Each run is a
-      session of its own, one after the other. Nobody can answer questions during a run, so whatever would ask
+      session of its own, in parallel to the chat. Nobody can answer questions during a run, so whatever would ask
       is declined unless it is allowed here.
     </p>
   </aside>
@@ -175,6 +175,21 @@
             {/each}
           </div>
         </div>
+
+        {#if (info?.agents ?? []).length > 1 || form.agent}
+          <label class="col">
+            <span>Agent</span>
+            <select bind:value={form.agent}>
+              <option value="">default</option>
+              {#each (info?.agents ?? []).filter((a) => a !== "default") as name}<option value={name}>{name}</option>{/each}
+              {#if form.agent && !(info?.agents ?? []).includes(form.agent)}<option value={form.agent}>{form.agent} (missing)</option>{/if}
+            </select>
+            <small>
+              The run works as this agent: its model and instructions. The tools, skills, hosts and write mode
+              below can only narrow what the agent has: a run gets what both allow.
+            </small>
+          </label>
+        {/if}
 
         <label class="col">
           <span>Hosts scripts may reach (one per line)</span>

@@ -25,6 +25,7 @@ export const blank = () => ({
   skills: [],
   hosts: "",
   writes: "approve",
+  agent: "",
   callback_url: "",
   timeout_minutes: 10,
 });
@@ -39,6 +40,7 @@ export const toForm = (hook) => ({
   skills: [...hook.skills],
   hosts: hook.hosts.join("\n"),
   writes: hook.writes,
+  agent: hook.agent ?? "",
   callback_url: hook.callback_url ?? "",
   timeout_minutes: hook.timeout_minutes,
 });

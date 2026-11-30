@@ -12,6 +12,7 @@
   import SettingsPage from "./pages/SettingsPage.svelte";
   import FilesPage from "./pages/FilesPage.svelte";
   import HooksPage from "./pages/HooksPage.svelte";
+  import DevicesPage from "./pages/DevicesPage.svelte";
   import ApprovalsPage from "./pages/ApprovalsPage.svelte";
 
   onMount(checkAuth);
@@ -32,6 +33,8 @@
   <FilesPage />
 {:else if nav.path.startsWith("/hooks")}
   <HooksPage />
+{:else if nav.path.startsWith("/devices")}
+  <DevicesPage />
 {:else if nav.path.startsWith("/approvals")}
   <ApprovalsPage />
 {:else}

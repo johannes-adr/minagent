@@ -4,12 +4,20 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
+    "fetch-models": "node scripts/fetch-models.mjs",
+    "predev": "npm run fetch-models",
     "dev": "vite",
-    "build": "vite build"
+    "prebuild": "npm run fetch-models",
+    "build": "vite build",
+    "test": "vitest run"
   },
   "devDependencies": {
+    "@ricky0123/vad-web": "^0.0.31",
     "@sveltejs/vite-plugin-svelte": "^7.3.1",
+    "onnxruntime-web": "^1.31.1",
+    "openwakeword-wasm-browser": "^0.1.1",
     "svelte": "^5.58.0",
-    "vite": "^8.3.8"
+    "vite": "^8.3.8",
+    "vitest": "^5.1.2"
   }
 }

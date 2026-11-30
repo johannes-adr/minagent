@@ -4,6 +4,7 @@
   import { get, put } from "../lib/api.js";
   import { go } from "../lib/route.svelte.js";
   import SettingField from "../components/SettingField.svelte";
+  import ConnectionsSection from "../components/ConnectionsSection.svelte";
 
   let config = $state(null);
   let draft = $state({}); // name -> edited value; `null` removes the setting from the file
@@ -14,7 +15,7 @@
   let secretValue = $state("");
 
   const GROUPS = [
-    ["Model", (n) => n.startsWith("LLM_") || n === "AGENT_CONTEXT_WINDOW"],
+    ["Model", (n) => n.startsWith("LLM_") || n === "AGENT_CONTEXT_WINDOW" || n === "AGENT_MAX_PARALLEL"],
     ["Providers", (n) => /^(OPENAI|ANTHROPIC|OLLAMA)_/.test(n)],
     ["Tools and skills", (n) => n === "AGENT_TOOLS" || n === "AGENT_DISABLED_SKILLS"],
     ["execute_javascript", (n) => n.startsWith("AGENT_JS_")],
@@ -100,6 +101,9 @@
             onchange={(v) => edit(entry.name, v)} onreset={() => reset(entry.name)} ondelete={() => deleteSecret(entry)}
           />
         {/each}
+        {#if title === "Providers"}
+          <ConnectionsSection />
+        {/if}
         {#if title === "Secrets"}
           <form class="add" onsubmit={(e) => { e.preventDefault(); addSecret(); }}>
             <input placeholder="NAME (e.g. GITLAB)" bind:value={secretName} />

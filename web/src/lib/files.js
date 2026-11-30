@@ -1,6 +1,6 @@
 import { post } from "./api.js";
 
-// The file API: every call names a root (`skills` or `work`) and a path inside it.
+// The file API: every call names a root (`skills`, `agents` or `work`) and a path inside it.
 async function call(op, body) {
   const response = await post("/files/" + op, body);
   const data = await response.json().catch(() => ({}));
@@ -10,6 +10,7 @@ async function call(op, body) {
 
 export const ROOTS = [
   { id: "skills", label: "Skills", hint: "skills/ — instructions the agent loads on demand" },
+  { id: "agents", label: "Agents", hint: "agents/<name>/AGENT.md — an agent's model, tools and instructions" },
   { id: "work", label: "Working directory", hint: "work/ — where the agent keeps its files" },
 ];
 
@@ -23,6 +24,20 @@ export const rename = (root, from, to) => call("rename", { root, from, to });
 export const join = (dir, name) => (dir ? `${dir}/${name}` : name);
 export const parent = (path) => path.split("/").slice(0, -1).join("/");
 export const base = (path) => path.split("/").pop();
+
+/** The text a new agent profile starts from (name and description are required). */
+export const agentTemplate = (name) => `---
+name: ${name}
+description: What this agent is for, in one line.
+# llm: openai/gpt-5.5-mini        # <connection>/<model>; default: the configured model
+# tools: [use_skill, ask_user]    # default: all tools
+# skills: [paperless]             # default: the configured ones
+# hosts: [paperless.local]        # hosts its scripts may reach
+# writes: approve                 # deny | approve | allow
+---
+
+You are ${name}. Instructions for the agent go here.
+`;
 
 /** The text a new skill starts from (name and description are required by the format). */
 export const skillTemplate = (name) => `---
