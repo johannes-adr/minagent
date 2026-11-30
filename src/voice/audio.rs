@@ -1,12 +1,5 @@
 //! Audio helpers: PCM16 mono is the internal format; this converts it to and from bytes and
-//! WAV files and resamples it between rates.
-
-/// A chunk of audio: PCM16 mono samples and the rate they are at.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Pcm {
-    pub rate: u32,
-    pub samples: Vec<i16>,
-}
+//! resamples it between rates.
 
 /// The samples of little-endian PCM16 `bytes`. A trailing odd byte is left out.
 pub fn samples_from_le(bytes: &[u8]) -> Vec<i16> {
@@ -42,26 +35,6 @@ impl Unpacker {
         }
         samples_from_le(bytes)
     }
-}
-
-/// A mono PCM16 WAV file.
-pub fn wav(samples: &[i16], rate: u32) -> Vec<u8> {
-    let data = (samples.len() * 2) as u32;
-    let mut out = Vec::with_capacity(44 + samples.len() * 2);
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&(36 + data).to_le_bytes());
-    out.extend_from_slice(b"WAVEfmt ");
-    out.extend_from_slice(&16u32.to_le_bytes()); // size of the fmt chunk
-    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    out.extend_from_slice(&1u16.to_le_bytes()); // mono
-    out.extend_from_slice(&rate.to_le_bytes());
-    out.extend_from_slice(&(rate * 2).to_le_bytes()); // bytes per second
-    out.extend_from_slice(&2u16.to_le_bytes()); // bytes per frame
-    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&data.to_le_bytes());
-    out.extend_from_slice(&samples_to_le(samples));
-    out
 }
 
 /// Linear-interpolation resampler for a stream: chunks may be fed one after the other and
@@ -133,23 +106,6 @@ mod tests {
         }
         assert_eq!(got, [258, -2, 7]);
         assert!(unpacker.push(&[]).is_empty());
-    }
-
-    #[test]
-    fn a_wav_has_the_header_of_mono_pcm16() {
-        let file = wav(&[1, -2, 3], 16_000);
-        assert_eq!(&file[..4], b"RIFF");
-        assert_eq!(u32::from_le_bytes(file[4..8].try_into().unwrap()), 36 + 6);
-        assert_eq!(&file[8..16], b"WAVEfmt ");
-        assert_eq!(u16::from_le_bytes(file[20..22].try_into().unwrap()), 1); // PCM
-        assert_eq!(u16::from_le_bytes(file[22..24].try_into().unwrap()), 1); // mono
-        assert_eq!(u32::from_le_bytes(file[24..28].try_into().unwrap()), 16_000);
-        assert_eq!(u32::from_le_bytes(file[28..32].try_into().unwrap()), 32_000);
-        assert_eq!(u16::from_le_bytes(file[34..36].try_into().unwrap()), 16);
-        assert_eq!(&file[36..40], b"data");
-        assert_eq!(u32::from_le_bytes(file[40..44].try_into().unwrap()), 6);
-        assert_eq!(samples_from_le(&file[44..]), [1, -2, 3]);
-        assert_eq!(wav(&[], 8000).len(), 44);
     }
 
     #[test]

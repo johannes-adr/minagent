@@ -1,88 +1,45 @@
-# Realtime voice mode (speech-to-speech): spec
+# Live voice (speech to speech): as built
 
-Status: not planned yet; to do once the cascaded pipeline of [voice-plan.md](voice-plan.md) works and lower latency is wanted.
-
-## Idea
-
-Instead of STT → agent LLM → TTS, a speech-to-speech model (OpenAI Realtime API, e.g. GPT-Realtime-2; later Gemini Live) holds the spoken conversation. It does **not** replace the agent: it is a voice front end that delegates every real task to the minagent agent through one tool. Small talk and short answers come immediately; tasks get a spoken "one moment" and then the agent's result.
+`/api/talk` is served by GPT-Live (`src/voice/live.rs`, `src/frontend/talk.rs`), which replaced the cascade of speech to text, agent and text to speech. The device protocol of [voice-plan.md](voice-plan.md) and the `/talk` page did not change.
 
 ```
-Pi ──PCM──▶ minagent /api/talk ──▶ RealtimeVoice session (provider WebSocket)
-                                       │ function call ask_agent(task)
-                                       ▼
-                                 agent Session (tools, skills, approvals, its own LLM)
-                                       │ report
-Pi ◀──PCM── minagent ◀── realtime audio ◀┘ function result
+Pi ──PCM──▶ minagent /api/talk ──▶ GPT-Live session (WebSocket, wss://api.openai.com/v1/live/sessions)
+                                      │ function call ask_agent(task)   (delegation type "responses")
+                                      ▼
+                                agent Session (tools, skills, approvals, its own LLM)
+                                      │ answer
+Pi ◀──PCM── minagent ◀── voice audio ◀┘ function result, said in the voice's own words
 ```
 
-The Pi and the `/api/talk` protocol stay the same; only the server side changes. A device or agent chooses the mode: `voice_mode: cascade | realtime` in `AGENT.md`, plus `realtime: <connection>/<model>` and `voice`.
+## How it works
 
-## Interface
+- One live session per connection, opened with the first utterance and closed after 10 s without an utterance or a task (the next utterance opens a new one; it is billed while open) (`session.start`: model `gpt-live-1.1`, voice from the profile, PCM16 at 24 kHz, delegation `responses` with the one function `ask_agent` and the backend model `gpt-6-luna`). The key stays on the server. Client audio is resampled from the device's rate to 24 kHz.
+- GPT-Live finds the end of a turn from the audio itself and has no commit event, so after `end` 0.9 s of silence is sent.
+- The backend model calls `ask_agent(task)`; minagent runs the task as a prompt in the device's conversation (same history, tools, approvals, `AGENT_MAX_PARALLEL` slot) and returns the agent's text as the function output (`response.item.create` + `response.create`). The voice says it briefly.
+- `ask_user` questions go to the screen and to the voice (`session.commentary.append` with the delegation id); the next thing the user says is the answer (or a tap). Approvals stay touch only.
+- The live API has no end-of-response event: a turn is over (`audio_end`, `done`) when 1.5 s pass with nothing heard or said and no task runs. An utterance nothing reacts to ends after 8 s with an empty transcript.
+- Barge-in: a new `start` or `cancel` stops the agent's task (unless it waits for an answer), closes the audio and drops the voice's output until the user speaks. The model's own interruption handling is not controlled; there is no cancel event in GPT-Live.
+- The session saved as `talk: <device>` holds what was heard and said and the agent's own history.
 
-```rust
-#[async_trait]
-pub trait RealtimeVoice: Send + Sync {
-    async fn open(&self, opts: RealtimeOptions) -> Result<Box<dyn RealtimeSession>, String>;
-}
+## Checked against the live service
 
-pub struct RealtimeOptions {
-    pub instructions: String,      // voice persona + delegation rules (below)
-    pub voice: String,
-    pub language: Option<String>,
-    pub tools: Vec<ToolSpec>,      // ask_agent, optionally cancel_task
-    pub input_rate: u32,           // the session resamples to what the provider wants
-}
+A run of `cargo test real_service -- --ignored --nocapture` (needs `OPENAI_API_KEY` and `LIVE_TEST_PCM`, a raw PCM16 24 kHz file with a spoken question) showed: `session.start` with `gpt-live-1.1` and the backend model `gpt-6-luna` is accepted; the question was transcribed; the voice said "ok, I'll look" and called `ask_agent` with a task that rewords the question; the function output was spoken. The backend model name differs between OpenAI's pages (`gpt-6-luna`, `gpt-5.6-luna`), so it is a constant (`DELEGATE_MODEL`).
 
-#[async_trait]
-pub trait RealtimeSession: Send {
-    async fn push_audio(&mut self, pcm: &[i16]) -> Result<(), String>;
-    async fn commit(&mut self) -> Result<(), String>;          // client VAD end (if server VAD is off)
-    async fn cancel_response(&mut self) -> Result<(), String>; // barge-in
-    async fn tool_result(&mut self, call_id: &str, output: &str) -> Result<(), String>;
-    async fn say(&mut self, text: &str) -> Result<(), String>; // speak a message the server injects (e.g. an approval result)
-    async fn next(&mut self) -> Option<RealtimeEvent>;
-}
+## Not verified
 
-pub enum RealtimeEvent {
-    UserTranscript { text: String, is_final: bool },
-    AssistantTranscript(String),  // text of what is being spoken, for the screen and the saved session
-    Audio(Pcm),
-    AudioDone,
-    ToolCall { call_id: String, name: String, args: Value },
-    SpeechStarted,                // provider VAD: the user talks (barge-in)
-    Error(String),
-}
-```
+Turn detection settings and a cancel event are not documented, so barge-in relies on the model's own handling; how reliably the model delegates data requests instead of answering itself; the cost per minute (the session is billed while it is open: the session closes with the connection, so a kiosk page that stays connected keeps it open).
 
-First implementation: OpenAI Realtime over a server-side WebSocket (the key stays on the server; no ephemeral tokens in the browser). Turn detection: provider's server or semantic VAD, so the client's VAD only gates the microphone.
 
-## Delegation
+## Backends
 
-Tools offered to the realtime model:
+The model name in the profile's `live:` picks the protocol (`Backend::for_model` in `src/voice/live.rs`); the rest of the program sees only `Live` and `LiveEvent`.
 
-- `ask_agent(task: string)`: runs `task` as a prompt in the agent's session (same history across turns of a talk conversation). Returns the agent's final answer.
-- `cancel_task()`: stops the running agent prompt.
+| Model | Backend | Address | Delegation |
+|---|---|---|---|
+| `gpt-live-*` | GPT-Live | `/v1/live/sessions` | OpenAI's `delegation` (backend model `gpt-6-luna`) |
+| `gpt-realtime-*` (incl. `-mini`) | Realtime API | `/v1/realtime?model=…` | the speech model calls `ask_agent` itself |
+| `gemini-*` | Gemini Live | `…BidiGenerateContent`, key in `x-goog-api-key` | the model calls `ask_agent` itself |
 
-Instructions (core):
+Differences that matter: GPT-Live and the Realtime API have no common events (`session.*` vs `input_audio_buffer.*`, `response.*`); Gemini's messages have no `type` and may arrive as binary frames. The Realtime API and Gemini end turns by their own voice detection (the 0.9 s of silence after `end` still helps); `Live::say` becomes a `response.create` with instructions (Realtime) or a text input (Gemini); interrupting (`Live::instruct`) cancels the response (Realtime) or does nothing (Gemini stops by itself when the user talks). A Gemini voice name (`Puck`) replaces `marin`.
 
-> You are the voice of the assistant "<agent name>". For anything that needs facts, the user's data, actions, tools or more than general knowledge, call `ask_agent` with a complete description of the task in the user's words; never invent results. Before a call that may take time, say a short sentence like "Moment, ich schaue nach." Speak the agent's result briefly and naturally. Small talk, greetings and clarifying questions you handle yourself.
-
-- While `ask_agent` runs, the agent's `ask_user` questions and approvals are sent to the screen as in cascade mode; a question can also be passed to the realtime model with `say` and its spoken answer routed back as the answer.
-- Approvals stay touch only, never by voice.
-- Long tasks: if the agent takes longer than ~20 s, the tool returns "still working" and the result is injected later with `say` (needs a timeout and a pending-task slot).
-
-## History and storage
-
-- The provider holds the realtime conversation; minagent mirrors it: user transcripts and assistant transcripts are saved with the talk session, plus the agent's own session as today.
-- Realtime sessions have a maximum length at the provider: on expiry, open a new one seeded with a short summary of the mirrored transcript.
-
-## Risks and checks before building
-
-- The realtime model may answer on its own instead of delegating. Measure with a set of test utterances (facts about the user's data, actions) how often it calls `ask_agent`; tighten instructions or force a tool call for certain intents.
-- Cost per minute is usually much higher than the cascade; add a usage display and a per-device limit.
-- Only realtime providers work for the voice part; the agent's own LLM stays freely chosen.
-- Echo: the provider's VAD hears the speaker unless the device cancels echo; keep the hardware recommendation.
-
-## Done when
-
-- A device in `realtime` mode answers small talk in well under the cascade's latency, delegates data and action requests reliably, shows approvals on the screen, supports barge-in, and its conversations appear in the session list like other talks.
+**Not verified against the real services:** only GPT-Live was (see above). The Realtime API and Gemini Live code follows their documented protocols and is covered by unit tests of the messages, not by a run against the services; the Gemini model names (3.1 Flash Live and newer) are taken as given.

@@ -26,6 +26,9 @@ export const DEFAULTS = {
   prerollMs: 500,
   endSilenceMs: 800,
   threshold: 0.5, // wake word
+  bargeIn: true, // speaking over the voice interrupts it (needs echo cancellation)
+  bargeMs: 320, // how long that speech has to last
+  bargeThreshold: 0.8, // speech probability for it
 };
 
 const SAMPLES_PER_MS = 16;
@@ -46,6 +49,11 @@ export class Controller {
     this.unpacker = new PcmUnpacker();
     this.slicerVad = new FrameSlicer(FRAME_SAMPLES);
     this.slicerWake = new FrameSlicer(STEP);
+    this.slicerBarge = new FrameSlicer(FRAME_SAMPLES);
+    this.bargeEndpointer = new Endpointer({ startThreshold: this.config.bargeThreshold, startMs: this.config.bargeMs });
+    this.bargeBuf = [];
+    this.bargeSamples = 0;
+    this.bargeWasOn = false;
     this.preroll = [];
     this.prerollSamples = 0;
     this.vadChain = Promise.resolve();
@@ -102,6 +110,10 @@ export class Controller {
 
   setVad(vad) {
     this.vad = vad;
+  }
+
+  setBargeIn(on) {
+    this.config.bargeIn = on;
   }
 
   setThreshold(value) {
@@ -386,6 +398,8 @@ export class Controller {
       for (const frame of this.slicerVad.push(chunk)) this.vadChain = this.vadChain.then(() => this.runVad(frame, epoch));
     }
 
+    this.listenForBarge(chunk);
+
     const wakeOn = !!this.wake && !this.armed && !this.streaming;
     if (wakeOn && !this.wakeWasOn) {
       this.wake.reset();
@@ -400,6 +414,60 @@ export class Controller {
         this.wakeChain = this.wakeChain.then(() => this.runWake(frame));
       }
     }
+  }
+
+  /** While the voice speaks, speech of the user (not just the wake word) interrupts it. */
+  listenForBarge(chunk) {
+    const on = this.config.bargeIn && !!this.vad && this.state.phase === "speaking" && !this.armed && !this.streaming;
+    if (!on) {
+      if (this.bargeWasOn) {
+        this.bargeWasOn = false;
+        this.bargeBuf = [];
+        this.bargeSamples = 0;
+      }
+      return;
+    }
+    if (!this.bargeWasOn) {
+      this.bargeWasOn = true;
+      this.bargeEndpointer.reset();
+      this.slicerBarge.reset();
+      this.vad.reset();
+    }
+    // Keep the last moments, so that the first word is not cut off.
+    this.bargeBuf.push(chunk);
+    this.bargeSamples += chunk.length;
+    while (this.bargeSamples - this.bargeBuf[0].length >= this.config.prerollMs * SAMPLES_PER_MS) {
+      this.bargeSamples -= this.bargeBuf.shift().length;
+    }
+    const epoch = this.epoch;
+    for (const frame of this.slicerBarge.push(chunk)) this.vadChain = this.vadChain.then(() => this.runBarge(frame, epoch));
+  }
+
+  async runBarge(frame, epoch) {
+    if (epoch !== this.epoch || !this.vad || this.state.phase !== "speaking") return;
+    let probability;
+    try {
+      probability = await this.vad.process(pcm16ToFloat(frame));
+    } catch {
+      return;
+    }
+    if (epoch !== this.epoch || this.state.phase !== "speaking") return;
+    if (this.bargeEndpointer.update(probability) === "start") this.bargeIn();
+  }
+
+  /** The user speaks over the voice: stop it and take what is being said as the next utterance. */
+  bargeIn() {
+    const heard = this.bargeBuf;
+    this.bargeBuf = [];
+    this.bargeSamples = 0;
+    this.bargeWasOn = false;
+    this.cancelAnswer();
+    this.arm("barge", this.config.wakeTimeoutMs);
+    this.preroll = heard;
+    this.prerollSamples = heard.reduce((n, c) => n + c.length, 0);
+    this.endpointer.speaking = true; // the utterance has begun: the VAD now waits for its end
+    this.endpointer.quiet = 0;
+    this.beginUtterance();
   }
 
   async runVad(frame, epoch) {

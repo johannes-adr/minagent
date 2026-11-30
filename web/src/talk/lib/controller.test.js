@@ -169,6 +169,45 @@ describe("the wake word", () => {
   });
 });
 
+describe("speaking over the voice", () => {
+  const speaking = async () => {
+    const r = rig();
+    r.c.handleMessage({ type: "audio_start", seq: 1 });
+    r.c.handleMessage({ type: "audio_end", seq: 1 });
+    r.c.handleMessage({ type: "text", text: "Antwort" });
+    r.c.handleBinary?.(pcmOf(100));
+    r.c.set({ phase: "speaking" });
+    return r;
+  };
+
+  it("interrupts it: cancel, flush, then the speech is sent as a new utterance with its first word", async () => {
+    const r = await speaking();
+    r.vad.next = 0.95;
+    await r.mic(12);
+    expect(r.types().slice(0, 2)).toEqual(["cancel", "start"]);
+    expect(r.player.clears).toBeGreaterThan(0);
+    expect(r.audio.length).toBeGreaterThan(5); // the moments before the speech went along
+    expect(r.state.phase).toBe("listening");
+    r.vad.next = 0;
+    await r.mic(30);
+    expect(r.types()).toContain("end");
+  });
+
+  it("ignores a short noise and does nothing when it is turned off", async () => {
+    const r = await speaking();
+    r.vad.next = 0.95;
+    await r.mic(2); // 80 ms
+    r.vad.next = 0;
+    await r.mic(5);
+    expect(r.types()).toEqual([]);
+    const off = await speaking();
+    off.c.setBargeIn(false);
+    off.vad.next = 0.95;
+    await off.mic(20);
+    expect(off.types()).toEqual([]);
+  });
+});
+
 describe("the answer", () => {
   async function asked(r) {
     r.c.pttTap();

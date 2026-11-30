@@ -9,3 +9,5 @@ auth.json
 connections.json
 devices.json
 /agents
+.openaikey
+.geminikey

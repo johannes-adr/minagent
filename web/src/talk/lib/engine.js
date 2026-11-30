@@ -29,7 +29,7 @@ export class Engine {
         player: this.player,
         onState,
       },
-      { threshold: settings.threshold },
+      { threshold: settings.threshold, bargeIn: settings.bargeIn !== false },
     );
     this.socket = null;
     this.mic = null;
@@ -110,6 +110,10 @@ export class Engine {
         this.controller.set({ wake: "error", notice: `Wake word model not loaded (${error.message}). Use the talk button, or: ${MISSING}.` });
       }
     }
+  }
+
+  setBargeIn(on) {
+    this.controller.setBargeIn(on);
   }
 
   setThreshold(value) {

@@ -45,8 +45,8 @@ pub struct Profile {
     /// What its scripts may do that changes data.
     pub writes: Option<Writes>,
     /// Voice settings, used by the talk page (not by chats).
-    pub stt: Option<String>,
-    pub tts: Option<String>,
+    /// The live voice model, as `<connection>/<model>`.
+    pub live: Option<String>,
     pub voice: Option<String>,
     pub language: Option<String>,
     /// The text after the frontmatter, trimmed.
@@ -66,8 +66,7 @@ impl Profile {
             "skills": self.skills,
             "hosts": self.hosts,
             "writes": self.writes.map(Writes::name),
-            "stt": self.stt,
-            "tts": self.tts,
+            "live": self.live,
             "voice": self.voice,
             "language": self.language,
         })
@@ -248,8 +247,7 @@ pub(crate) fn parse(text: &str, dir_name: &str) -> Result<Profile, String> {
         skills: list_of("skills"),
         hosts,
         writes,
-        stt: text_of("stt")?,
-        tts: text_of("tts")?,
+        live: text_of("live")?,
         voice: text_of("voice")?,
         language: text_of("language")?,
         instructions: body.trim().to_owned(),
@@ -307,7 +305,7 @@ mod tests {
 
     const FULL: &str = "---\nname: haushalt\ndescription: \"Voice assistant for lists, calendar, lights\"\n\
         llm: openai/gpt-5.5-mini\ntools: [execute, use_skill, ask_user]\nskills:\n  - paperless\n  - other\n\
-        hosts: [Paperless.local]\nwrites: approve\nstt: openai/gpt-4o-mini-transcribe\ntts: openai/gpt-4o-mini-tts\n\
+        hosts: [Paperless.local]\nwrites: approve\nlive: openai/gpt-live-1.1\n\
         voice: alloy\nlanguage: de\ncolor: blue\n---\n\nYou are the household assistant.\n\nBe brief.\n";
 
     #[test]
@@ -321,8 +319,7 @@ mod tests {
         assert_eq!(profile.hosts.as_deref(), Some(&["paperless.local".to_owned()][..]));
         assert_eq!(profile.writes, Some(Writes::Approve));
         // The voice settings are parsed and kept, though nothing uses them yet.
-        assert_eq!(profile.stt.as_deref(), Some("openai/gpt-4o-mini-transcribe"));
-        assert_eq!(profile.tts.as_deref(), Some("openai/gpt-4o-mini-tts"));
+        assert_eq!(profile.live.as_deref(), Some("openai/gpt-live-1.1"));
         assert_eq!((profile.voice.as_deref(), profile.language.as_deref()), (Some("alloy"), Some("de")));
         assert_eq!(profile.instructions, "You are the household assistant.\n\nBe brief.");
         // Unknown fields (`color`) are ignored; the page gets no instructions.

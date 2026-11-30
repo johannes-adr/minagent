@@ -62,9 +62,8 @@ tools: [use_skill, ask_user]  # optional; default: the tools AGENT_TOOLS enables
 skills: [paperless]           # optional allowlist; default: the configured ones
 hosts: [paperless.local]      # optional: the only hosts its execute_javascript scripts may reach
 writes: approve               # optional: deny | approve | allow, for scripts that change data
-stt: openai/gpt-4o-mini-transcribe   # voice settings for devices (see Voice devices)
-tts: openai/gpt-4o-mini-tts
-voice: alloy
+live: openai/gpt-live-1.1     # voice settings for devices (see Voice devices)
+voice: marin
 language: de
 ---
 You are the household assistant. …
@@ -81,11 +80,12 @@ A connection is access to a provider: a kind (`openai`, also for OpenAI-compatib
 
 ## Voice devices
 
-A device (a Raspberry Pi with a microphone, speaker and screen, say) talks to one agent through the WebSocket `GET /api/talk`. Create it on the Devices page: the token is shown once and opens `/api/talk` only, never the rest of the API. The device sends it in its first message (`{"type":"hello","token":"...","sample_rate":16000}`), then PCM16 mono audio per utterance (`start`, binary frames, `end`) and gets the transcript, the answer as text and as spoken PCM, tool cards, questions and approvals; the protocol is in [docs/voice-plan.md](docs/voice-plan.md). Speech to text, the agent and text to speech run one after the other: the answer is spoken sentence by sentence while it is still being written.
+A device (a Raspberry Pi with a microphone, speaker and screen, say) talks to one agent through the WebSocket `GET /api/talk`. Create it on the Devices page: the token is shown once and opens `/api/talk` only, never the rest of the API. The device sends it in its first message (`{"type":"hello","token":"...","sample_rate":16000}`), then PCM16 mono audio per utterance (`start`, binary frames, `end`) and gets the transcript, the answer as text and as spoken PCM, tool cards, questions and approvals; the protocol is in [docs/voice-plan.md](docs/voice-plan.md). The voice is GPT-Live, a speech-to-speech model: it listens and talks by itself and hands everything that needs facts, tools or your data to the agent (one function, `ask_agent`), then says the agent's answer in its own words. Small talk never reaches the agent.
 
-- The voice comes from the agent's profile: `stt`, `tts` (`<connection>/<model>`), `voice` and `language`; without them the connection `default` must be an `openai` one (OpenAI or a compatible server such as Speaches or LocalAI: give the connection its base URL, e.g. `http://host:8000/v1`) and the models are `gpt-4o-mini-transcribe`, `gpt-4o-mini-tts` and the voice `alloy`.
+- Three voice backends, chosen by the model name in `live:`: `openai/gpt-live-1.1` (GPT-Live), `openai/gpt-realtime-2.1-mini` or any other `gpt-realtime-*` (Realtime API) and `gemini/<model>` (Gemini Live; the key comes from `GEMINI_API_KEY`, `GOOGLE_API_KEY` or the file `.geminikey`, the part before the `/` is only a label, and the voice is a Gemini voice such as `Puck`).
+- The voice comes from the agent's profile: `live` (`<connection>/<model>`), `voice` and `language`; without them the connection `default` must be an `openai` one with an API key (a base URL is used as `wss://…/live/sessions`) and the model is `gpt-live-1.1` with the voice `marin`. The live session opens with the first utterance of a connection and is closed after 10 s without an utterance; it is billed while it is open.
 - A device has a conversation of its own, in parallel to the chat and the webhook runs; it continues for `AGENT_TALK_IDLE_MINUTES` (default 5) after the last answer and is saved as a session titled `talk: <device>`.
-- Speaking while the agent answers stops it. Approvals appear as events for a touch dialog, never decided by voice.
+- Speaking while the agent works stops its task. Approvals appear as events for a touch dialog, never decided by voice.
 - The page for a device is `/talk`, a full-screen kiosk page for a Raspberry Pi with a touchscreen: wake word and voice activity detection run in the browser, no login (it asks for the device token once). Setup, Chromium kiosk flags, HTTPS and hardware: [docs/talk.md](docs/talk.md). Any other WebSocket client works too.
 
 ## Skills

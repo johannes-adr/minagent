@@ -30,6 +30,11 @@
       <span class="muted">Score of the wake word model right now ({app.view?.wake ?? "off"}).</span>
     </label>
 
+    <label class="check">
+      <input type="checkbox" checked={app.settings.bargeIn} onchange={(e) => update({ bargeIn: e.currentTarget.checked })} />
+      Speaking interrupts the voice <span class="muted">(needs a speakerphone with echo cancellation; otherwise the voice interrupts itself: turn this off and use the wake word)</span>
+    </label>
+
     <p class="muted">Device: {app.view?.device || "-"} / agent: {app.view?.agent || "-"} / voice activity: {app.view?.vad ?? "off"}</p>
 
     <div class="unpair">

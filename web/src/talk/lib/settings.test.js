@@ -14,8 +14,8 @@ describe("settings", () => {
 
   it("keeps what was saved, trims the token and ignores bad values", () => {
     const storage = memory();
-    expect(save({ token: "  abc ", model: "alexa", threshold: 0.7 }, storage)).toBe(true);
-    expect(load(storage)).toEqual({ token: "abc", model: "alexa", threshold: 0.7 });
+    expect(save({ token: "  abc ", model: "alexa", threshold: 0.7, bargeIn: false }, storage)).toBe(true);
+    expect(load(storage)).toEqual({ token: "abc", model: "alexa", threshold: 0.7, bargeIn: false });
     expect(sanitize({ model: "nope", threshold: "x" })).toEqual(defaults());
     expect(sanitize({ threshold: 5 }).threshold).toBe(0.95);
   });

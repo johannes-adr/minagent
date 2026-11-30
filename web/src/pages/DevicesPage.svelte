@@ -102,7 +102,7 @@
             {#each info?.agents ?? ["default"] as name}<option value={name}>{name}</option>{/each}
           </select>
         </label>
-        <small>The agent's profile can set <code>stt</code>, <code>tts</code>, <code>voice</code> and <code>language</code>.</small>
+        <small>The agent's profile can set <code>live</code>, <code>voice</code> and <code>language</code>.</small>
         <div class="actions"><button class="btn primary" onclick={save}>Create device</button></div>
       </div>
     {:else if current}

@@ -3032,7 +3032,11 @@ mod tests {
         use tokio_tungstenite::tungstenite::Message as Wire;
         let model = MockCompletionModel::from_stream_turns([turn(MockStreamEvent::text("Guten Tag."))]);
         let (web, addr) = start_with(model).await;
-        web.talk.set_voice(crate::voice::mock::MockVoice::new(&["Hallo"], crate::voice::mock::MockTts::new(24_000)));
+        use crate::voice::live::mock;
+        let script = Arc::new(mock::Script::default());
+        script.on_audio.lock().unwrap().push((1, vec![json!({"type": "session.input_transcript.delta", "delta": "Hallo"}), mock::ask_event("c1", "Hallo")]));
+        script.on_result.lock().unwrap().extend([json!({"type": "session.output_transcript.delta", "delta": "Guten Tag."}), mock::audio_event(&[3, 4])]);
+        web.talk.set_voice(Arc::new(crate::voice::Fixed(mock::config(mock::serve(script).await))));
         let made = request(addr, "POST /api/devices/save", Some(&web.token), r#"{"name":"kitchen"}"#).await;
         let token = body_of(&made)["token"].as_str().unwrap().to_owned();
         // Whatever needs the page's login, the device's token is not good for.

@@ -38,5 +38,6 @@ export function update(patch) {
   app.settings = { ...app.settings, ...patch };
   settings.save(app.settings);
   if (patch.threshold !== undefined) engine?.setThreshold(patch.threshold);
+  if (patch.bargeIn !== undefined) engine?.setBargeIn(patch.bargeIn);
   if (patch.model !== undefined) engine?.loadWake(patch.model);
 }
