@@ -139,7 +139,7 @@ In the web UI scripts also have `schedule.call({{in | at, repeat, module, fn, ar
 `skill:` module called later with `args` (JSON) and returns a job id (`in` is seconds, `at` a local time like \"2026-12-01T07:00\", \
 `repeat` is \"daily\", \"weekdays\" or \"weekly:mo,fr\" and needs `at`); `schedule.list({{module}})`, `schedule.cancel(id)`; and, for the \
 voice device of this conversation (none in the web chat), `device.say(text)`, `device.show({{id, html, on, module, alarm}})`, \
-`device.hide(id)`, `device.list()`. They only change this program: they need no approval, and a call made later has exactly the hosts \
+`device.hide(id)`, `device.list()` (each with its `id`, `html`, `alarm`, `module`, `on` and `args`). They only change this program: they need no approval, and a call made later has exactly the hosts \
 and write permission of the call that scheduled it. Skills document how to use them. \
 Each call starts fresh; only files in `work` persist between calls. There are no \
 timers, no `require`, no npm packages, no `import` except `import {{ f }} from \"skill:<name>/<path>.js\"` of the \

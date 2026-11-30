@@ -17,6 +17,10 @@
 // for the user. Microphone audio only ever leaves the page inside an utterance, hence never
 // the media's sound. The wake word stays on (a bit less sensitive); it, or a touch on the talk
 // button, pauses the media and listens as usual.
+//
+// The same goes for the beep of a widget with `alarm`: it is sound the VAD could take for speech,
+// so while it beeps the page treats it like playing media. The wake word or a touch on the talk
+// button mutes the beep (the widget stays); it beeps again when an alarm widget is shown anew.
 import * as protocol from "./protocol.js";
 import { FrameSlicer, pcm16ToBytes, pcm16ToFloat, PcmUnpacker, rms } from "./pcm.js";
 import { Endpointer, FRAME_SAMPLES } from "./vad.js";
@@ -80,6 +84,7 @@ export class Controller {
     this.streaming = false;
     this.muted = false;
     this.mediaPlaying = false;
+    this.alarmMuted = false;
     this.resetAnswer();
     this.state = {
       link: "connecting",
@@ -100,6 +105,7 @@ export class Controller {
       clockOffset: 0, // the server's clock minus this page's, in ms
       mediaHosts: [], // where widgets may load video and audio from (the server's `talk.media_hosts`)
       mediaBlocked: [], // widgets whose media the browser would not start by itself
+      alarmMuted: false, // the user spoke or tapped: the beep of the alarm widgets is off until a new one is shown
       wakeScore: 0,
       wake: "off", // off | loading | ready | error
       vad: "off",
@@ -140,16 +146,45 @@ export class Controller {
 
   /** The wake word threshold now: higher while media plays. */
   wakeThreshold() {
-    return this.mediaPlaying ? Math.min(0.95, this.config.threshold + this.config.mediaBoost) : this.config.threshold;
+    return this.hush ? Math.min(0.95, this.config.threshold + this.config.mediaBoost) : this.config.threshold;
+  }
+
+  /** Whether an alarm widget is beeping. */
+  get beeping() {
+    return !this.state.alarmMuted && this.state.widgets.some((w) => w.alarm);
+  }
+
+  /** Media plays or an alarm beeps: sound the VAD could take for the user. */
+  get hush() {
+    return this.mediaPlaying || this.beeping;
   }
 
   /** Something started or stopped playing media (the page tells). */
   setMedia(playing) {
     if (playing === this.mediaPlaying) return;
     this.mediaPlaying = playing;
+    this.soundChanged();
+  }
+
+  /** The threshold follows; a listening window that was open (it would hear the sound) closes, an utterance goes on. */
+  soundChanged() {
     this.detector.threshold = this.wakeThreshold();
-    // A listening window that was open (it would hear the media) closes; an utterance goes on.
-    if (playing && this.armed && !this.streaming) this.disarm();
+    if (this.hush && this.armed && !this.streaming) this.disarm();
+  }
+
+  /** The user wants to say something: the beep of the alarm widgets stops (the widgets stay). */
+  muteAlarm() {
+    if (this.state.alarmMuted || !this.state.widgets.some((w) => w.alarm)) return;
+    this.set({ alarmMuted: true });
+    this.soundChanged();
+  }
+
+  /** The widgets changed: an alarm widget that is shown beeps again, and with none left the mute is over. */
+  setWidgets(widgets, fresh = false) {
+    const alarm = widgets.some((w) => w.alarm);
+    const alarmMuted = alarm && !fresh ? this.state.alarmMuted : false;
+    this.set({ widgets, alarmMuted });
+    this.soundChanged();
   }
 
   /** The widgets whose media needs a touch to start. */
@@ -203,13 +238,14 @@ export class Controller {
       case "ready":
         this.io.player.init(message.tts_sample_rate);
         // The server sends the widgets again right after `ready`.
-        this.set({ agent: message.agent || "", device: message.device || "", widgets: [], mediaHosts: message.media_hosts || [], ...this.offset(message) });
+        this.set({ agent: message.agent || "", device: message.device || "", widgets: [], alarmMuted: false, mediaHosts: message.media_hosts || [], ...this.offset(message) });
         break;
       case "widget":
-        this.set({ widgets: upsert(this.state.widgets, { id: message.id, html: message.html || "", alarm: !!message.alarm }), ...this.offset(message) });
+        this.setWidgets(upsert(this.state.widgets, { id: message.id, html: message.html || "", alarm: !!message.alarm }), !!message.alarm);
+        this.set(this.offset(message));
         break;
       case "widget_remove":
-        this.set({ widgets: this.state.widgets.filter((w) => w.id !== message.id) });
+        this.setWidgets(this.state.widgets.filter((w) => w.id !== message.id));
         break;
       case "transcript":
         this.muted = false;
@@ -314,7 +350,7 @@ export class Controller {
     const heard = this.heard;
     this.resetAnswer();
     if (this.state.question || this.armed || this.streaming) return;
-    if (heard && !this.mediaPlaying) this.arm("followup", this.config.followUpMs);
+    if (heard && !this.hush) this.arm("followup", this.config.followUpMs);
     else this.set({ phase: "idle", tool: "" });
   }
 
@@ -399,6 +435,7 @@ export class Controller {
   pttTap() {
     const { phase } = this.state;
     if (this.state.link !== "online") return;
+    this.muteAlarm();
     if (phase === "listening") {
       if (this.streaming) this.finishUtterance();
       else this.disarm();
@@ -414,6 +451,7 @@ export class Controller {
   onWake(score) {
     this.set({ wakeScore: score });
     if (this.state.link !== "online") return;
+    this.muteAlarm();
     if (this.busyAnswering()) this.cancelAnswer();
     this.arm("wake", this.config.wakeTimeoutMs);
   }
@@ -454,7 +492,7 @@ export class Controller {
       }
     }
 
-    if (this.armed && this.vad && (this.streaming || !this.mediaPlaying)) {
+    if (this.armed && this.vad && (this.streaming || !this.hush)) {
       const epoch = this.epoch;
       for (const frame of this.slicerVad.push(chunk)) this.vadChain = this.vadChain.then(() => this.runVad(frame, epoch));
     }
@@ -479,7 +517,7 @@ export class Controller {
 
   /** While the voice speaks, speech of the user (not just the wake word) interrupts it. */
   listenForBarge(chunk) {
-    const on = this.config.bargeIn && !!this.vad && !this.mediaPlaying && this.state.phase === "speaking" && !this.armed && !this.streaming;
+    const on = this.config.bargeIn && !!this.vad && !this.hush && this.state.phase === "speaking" && !this.armed && !this.streaming;
     if (!on) {
       if (this.bargeWasOn) {
         this.bargeWasOn = false;
@@ -542,7 +580,7 @@ export class Controller {
     }
     if (epoch !== this.epoch) return;
     const event = this.endpointer.update(probability);
-    if (event === "start" && this.armed && !this.streaming && !this.mediaPlaying) this.beginUtterance();
+    if (event === "start" && this.armed && !this.streaming && !this.hush) this.beginUtterance();
     else if (event === "end" && this.streaming) this.finishUtterance();
   }
 

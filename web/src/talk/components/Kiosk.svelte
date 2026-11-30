@@ -94,6 +94,7 @@
     mediaHosts={view?.mediaHosts ?? []}
     blocked={view?.mediaBlocked ?? []}
     hold={phase === "thinking" || phase === "speaking"}
+    muted={view?.alarmMuted ?? false}
     onaction={(id, action) => current()?.controller.widgetEvent(id, action)} />
 
   <footer>

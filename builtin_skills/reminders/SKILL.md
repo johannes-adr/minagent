@@ -12,7 +12,7 @@ through. Answer afterwards with **one short sentence** ("Ich erinnere dich um ac
 Arzttermin."), no details unless asked.
 
 ```js
-import { remind, list, cancel } from "skill:reminders/scripts/reminders.js";
+import { remind, list, cancel, dismiss } from "skill:reminders/scripts/reminders.js";
 console.log(JSON.stringify(remind({ in: 3600, text: "die Wäsche aufhängen" })));
 ```
 
@@ -21,6 +21,7 @@ console.log(JSON.stringify(remind({ in: 3600, text: "die Wäsche aufhängen" }))
 | `remind({ at \| in, text, repeat?, lang? })` | `{ id, text, due, repeat }` |
 | `list()` | `[{ id, text, due, repeat }]`, soonest first |
 | `cancel(id)` | `true` if it existed |
+| `dismiss()` | ids of the reminders that were on the screen, now hidden; `[]` if none. Cancels no job: a repeating reminder keeps its next time. |
 
 - `text` is what the user wants to be reminded of, short and in their words, without "erinnere
   mich" ("die Wäsche aufhängen", "Zahnarzt anrufen"). It is spoken as "Erinnerung: <text>", so
@@ -42,6 +43,10 @@ console.log(JSON.stringify(remind({ in: 3600, text: "die Wäsche aufhängen" }))
   which.
 - A reminder stays on the screen until the user presses **Erledigt**. One that came due while the
   agent was off is said as late.
+- When the user says "Erledigt", "Stopp", "Ist gut", "Danke" while a reminder is shown (or was
+  just said), call `dismiss()`, **never `cancel()`**: it would delete a repeating reminder for good.
+  Only an explicit "lösch die Erinnerung" or "nicht mehr erinnern" uses `cancel`. If `dismiss()`
+  returns `[]`, nothing was shown: say so briefly.
 
 If a call throws, tell the user briefly what is wrong and ask again; do not retry with guessed
 values. In the web chat the only voice device is used; if there are several, the

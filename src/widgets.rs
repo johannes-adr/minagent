@@ -76,7 +76,7 @@ impl Widget {
     /// What a script sees of it.
     pub fn to_script(&self) -> Value {
         let on: Map<String, Value> = self.on.iter().map(|(a, f)| (a.clone(), json!(f))).collect();
-        json!({"id": self.id, "html": self.html, "alarm": self.alarm, "module": self.module, "on": on})
+        json!({"id": self.id, "html": self.html, "alarm": self.alarm, "module": self.module, "on": on, "args": self.args})
     }
 }
 

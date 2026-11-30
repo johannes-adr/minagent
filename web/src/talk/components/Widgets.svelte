@@ -1,13 +1,14 @@
 <script>
   // What scripts on the server show: plain HTML, sanitized, with three generic behaviours
-  // (countdowns, clocks, buttons), a looping beep while a widget has `alarm`, and video or audio
+  // (countdowns, clocks, buttons), a looping beep while a widget has `alarm` (until `muted`: the
+  // user spoke or tapped; the widget keeps its pulsing look), and video or audio
   // from the allowed hosts (played by `media`, which waits while `hold` is set: the voice is busy).
   import { onMount } from "svelte";
   import { Beeper } from "../lib/beep.js";
   import { sanitize, tick } from "../lib/widgets.js";
 
   // `media` is a function: the engine (and its Media) may not exist yet when this first renders.
-  let { widgets = [], offset = 0, media = () => null, mediaHosts = [], blocked = [], hold = false, onaction = () => {} } = $props();
+  let { widgets = [], offset = 0, media = () => null, mediaHosts = [], blocked = [], hold = false, muted = false, onaction = () => {} } = $props();
 
   let root;
   const beeper = new Beeper();
@@ -27,7 +28,7 @@
     if (root) media()?.sync(root, hold);
   });
   $effect(() => {
-    if (ringing) beeper.start();
+    if (ringing && !muted) beeper.start();
     else beeper.stop();
   });
 

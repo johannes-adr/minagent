@@ -544,3 +544,96 @@ describe("media in a widget", () => {
     expect(r.state.phase).toBe("listening"); // the usual follow-up window
   });
 });
+
+describe("an alarm widget that beeps", () => {
+  const speakLoud = (r) => { r.vad.next = 0.95; };
+  const ring = (r, id = "ring-1") => r.c.handleMessage({ type: "widget", id, html: "<h2>Wecker</h2>", alarm: true });
+
+  it("is treated like media: no utterance from the beep, wake word a little less sensitive", async () => {
+    const r = rig({ threshold: 0.5 });
+    ring(r);
+    expect(r.c.detector.threshold).toBeCloseTo(0.65);
+    speakLoud(r);
+    await r.mic(10);
+    expect(r.types()).toEqual([]);
+    expect(r.state.phase).toBe("idle");
+  });
+
+  it("closes an open listening window when it starts", () => {
+    const r = rig();
+    r.c.pttTap();
+    expect(r.state.phase).toBe("listening");
+    ring(r);
+    expect(r.state.phase).toBe("idle");
+  });
+
+  it("is muted at once by the wake word, which then listens as usual; the widget stays", async () => {
+    const r = rig({ threshold: 0.5 });
+    ring(r);
+    r.c.onWake(0.9);
+    expect(r.state.alarmMuted).toBe(true);
+    expect(r.state.widgets.map((w) => w.id)).toEqual(["ring-1"]);
+    expect(r.state.widgets[0].alarm).toBe(true);
+    expect(r.state.phase).toBe("listening");
+    expect(r.c.detector.threshold).toBe(0.5);
+    speakLoud(r);
+    await r.mic(4);
+    expect(r.types()).toEqual(["start"]);
+  });
+
+  it("is muted by the talk button", () => {
+    const r = rig();
+    ring(r);
+    r.c.pttTap();
+    expect(r.state.alarmMuted).toBe(true);
+    expect(r.state.phase).toBe("listening");
+  });
+
+  it("stays muted for a second tap, and for other widgets, until the widget is removed", () => {
+    const r = rig();
+    ring(r);
+    r.c.pttTap();
+    r.c.pttTap();
+    r.c.handleMessage({ type: "widget", id: "clock", html: "x" });
+    expect(r.state.alarmMuted).toBe(true);
+    r.c.handleMessage({ type: "widget_remove", id: "clock" });
+    expect(r.state.alarmMuted).toBe(true);
+    r.c.handleMessage({ type: "widget_remove", id: "ring-1" });
+    expect(r.state.alarmMuted).toBe(false);
+    expect(r.c.beeping).toBe(false);
+  });
+
+  it("beeps again for a new ring or the same widget shown again", () => {
+    const r = rig();
+    ring(r);
+    r.c.pttTap();
+    ring(r, "ring-2");
+    expect(r.state.alarmMuted).toBe(false);
+    expect(r.c.beeping).toBe(true);
+    r.c.onWake(0.9);
+    expect(r.state.alarmMuted).toBe(true);
+    ring(r, "ring-2");
+    expect(r.state.alarmMuted).toBe(false);
+  });
+
+  it("a mute without an alarm widget does nothing", () => {
+    const r = rig();
+    r.c.pttTap();
+    expect(r.state.alarmMuted).toBe(false);
+  });
+
+  it("does not open the follow-up window after an answer while it beeps", async () => {
+    const r = rig();
+    r.c.pttTap();
+    speakFrames(r);
+    await r.mic(3);
+    silence(r);
+    await r.mic(30);
+    r.c.handleMessage({ type: "audio_start" });
+    r.c.handleMessage({ type: "done" });
+    ring(r);
+    r.c.handleMessage({ type: "audio_end" });
+    r.c.onDrained();
+    expect(r.state.phase).toBe("idle");
+  });
+});

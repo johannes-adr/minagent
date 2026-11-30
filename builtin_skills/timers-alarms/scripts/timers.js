@@ -2,7 +2,7 @@
 // execute_javascript. Nothing here is known to the harness: a timer is a scheduled call of
 // `ring` plus a countdown widget on the device.
 //
-// Called from a script:  startTimer, setAlarm, list, cancel.
+// Called from a script:  startTimer, setAlarm, list, cancel, stopRinging, snoozeRinging.
 // Called later by the harness (not by the model):  ring, stop, snooze, cancelWidget.
 
 const MODULE = "skill:timers-alarms/scripts/timers.js";
@@ -131,6 +131,43 @@ export function cancel(id) {
   const found = schedule.cancel(id);
   for (const prefix of ["timer", "alarm", "ring"]) hide(`${prefix}-${id}`);
   return found;
+}
+
+/** The ringing widgets of this device: [{ id, job, args }]. */
+function ringing() {
+  return device
+    .list()
+    .filter((w) => w.id.startsWith("ring-"))
+    .map((w) => ({ id: w.id, job: w.id.slice("ring-".length), args: w.args ?? {} }));
+}
+
+/**
+ * Stops whatever rings on the device (the voice's "Stopp"): hides every ringing widget. No job is
+ * cancelled, so a repeating alarm keeps its next time. Returns [{ id, kind, label }] of what was
+ * stopped (empty if nothing rang).
+ */
+export function stopRinging() {
+  return ringing().map(({ id, job, args }) => {
+    hide(id);
+    return { id: job, kind: args.kind ?? null, label: args.label ?? "" };
+  });
+}
+
+/**
+ * Like the "snooze" button for everything that rings: it stops, and rings again in `minutes`
+ * (default 5). Returns [{ id, kind, label, due }] of the new timers (empty if nothing rang).
+ */
+export function snoozeRinging(minutes = 5) {
+  const seconds = Math.round(Number(minutes) * 60);
+  if (!(seconds > 0)) throw new Error("minutes must be a number above 0");
+  return ringing().map(({ id, job, args }) => {
+    hide(id);
+    const { kind, label = "", lang } = args;
+    const again = schedule.call({ in: seconds, module: MODULE, fn: "ring", args: { kind: "timer", label, lang } });
+    const due = new Date(Date.now() + seconds * 1000).toISOString();
+    timerWidget(again, { label: label || words(lang)[kind] || words(lang).snoozed, lang }, due);
+    return { id: again, kind: kind ?? null, label, due };
+  });
 }
 
 /** Called when a timer or alarm is due: rings (or, if it was missed, only shows it). */

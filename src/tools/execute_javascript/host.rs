@@ -588,6 +588,32 @@ mod tests {
         assert!(out.contains("true true false"), "{out}");
         assert!(widgets().is_empty() && host.schedules.list(None).is_empty(), "{:?}", widgets());
 
+        // By voice: "Stopp" hides what rings but cancels no job (a repeating alarm keeps its next time);
+        // "noch zehn Minuten" starts a new timer.
+        let out = run("import { setAlarm } from 'skill:timers-alarms/scripts/timers.js'; console.log(setAlarm({ at: '07:00', repeat: 'daily', label: 'Arbeit' }).id);").await;
+        let daily = out.lines().last().unwrap().to_owned();
+        let job = host.schedules.list(None).into_iter().find(|j| j.id == daily).unwrap();
+        let out = ring("ring", job.args.clone(), json!({"id": daily, "device": "kitchen", "late": 0})).await;
+        assert!(out.starts_with("ok"), "{out}");
+        assert_eq!(widgets(), [format!("alarm-{daily}"), format!("ring-{daily}")]);
+        let out = run("import { stopRinging } from 'skill:timers-alarms/scripts/timers.js'; console.log(JSON.stringify(stopRinging()), JSON.stringify(stopRinging()));").await;
+        assert!(out.contains(&format!("[{{\"id\":\"{daily}\",\"kind\":\"alarm\",\"label\":\"Arbeit\"}}] []")), "{out}");
+        assert_eq!(widgets(), [format!("alarm-{daily}")]);
+        assert_eq!(host.schedules.list(None).len(), 1, "the repeating alarm keeps its next time");
+
+        ring("ring", job.args.clone(), json!({"id": daily, "device": "kitchen", "late": 0})).await;
+        let out = run("import { snoozeRinging } from 'skill:timers-alarms/scripts/timers.js'; console.log(JSON.stringify(snoozeRinging(10).map((x) => [x.kind, x.label])), snoozeRinging().length);").await;
+        assert!(out.contains("[[\"alarm\",\"Arbeit\"]] 0"), "{out}");
+        let jobs = host.schedules.list(None);
+        assert_eq!(jobs.len(), 2);
+        let snoozed = jobs.iter().find(|j| j.id != daily).unwrap();
+        assert_eq!(snoozed.args["label"], "Arbeit");
+        assert!(widgets().contains(&format!("timer-{}", snoozed.id)) && !widgets().contains(&format!("ring-{daily}")), "{:?}", widgets());
+        let due_in = snoozed.due - jiff::Timestamp::now().as_second();
+        assert!((590..=600).contains(&due_in), "{due_in}");
+        let out = run(&format!("import {{ cancel }} from 'skill:timers-alarms/scripts/timers.js'; console.log(cancel('{daily}'), cancel('{}'));", snoozed.id)).await;
+        assert!(out.contains("true true") && widgets().is_empty(), "{out} {:?}", widgets());
+
         // A reminder: said and shown with a done button.
         let out = run("import { remind, list } from 'skill:reminders/scripts/reminders.js';\n\
              const r = remind({ in: 3600, text: 'die Wäsche aufhängen' }); console.log(r.id, JSON.stringify(list()));").await;
@@ -606,6 +632,9 @@ mod tests {
         assert_eq!(said().last().unwrap(), "Erinnerung: die Wäsche aufhängen");
         let widget = fake.widgets.lock().unwrap()[0].1.clone();
         assert!(widget.html.contains("die Wäsche aufhängen") && widget.on.contains_key("done"));
+        let out = run("import { dismiss } from 'skill:reminders/scripts/reminders.js'; console.log(JSON.stringify(dismiss()), JSON.stringify(dismiss()));").await;
+        assert!(out.contains(&format!("[\"{}\"] []", reminder.id)), "{out}");
+        assert!(widgets().is_empty() && host.schedules.list(None).len() == 1, "dismiss cancels no job");
         let bad = run("import { remind } from 'skill:reminders/scripts/reminders.js'; remind({ text: 'x' });").await;
         assert!(bad.starts_with("error") && bad.contains("exactly one"), "{bad}");
     }

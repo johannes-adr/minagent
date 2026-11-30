@@ -13,7 +13,7 @@ sentence** ("Timer für zehn Minuten läuft.", "Wecker auf sieben Uhr gestellt."
 asked.
 
 ```js
-import { startTimer, setAlarm, list, cancel } from "skill:timers-alarms/scripts/timers.js";
+import { startTimer, setAlarm, list, cancel, stopRinging, snoozeRinging } from "skill:timers-alarms/scripts/timers.js";
 console.log(JSON.stringify(startTimer({ seconds: 600, label: "Nudeln" })));
 ```
 
@@ -23,6 +23,8 @@ console.log(JSON.stringify(startTimer({ seconds: 600, label: "Nudeln" })));
 | `setAlarm({ at, label?, repeat?, lang? })` | `{ id, label, due, repeat }`. The device shows the alarm time. |
 | `list()` | `[{ id, kind: "timer" \| "alarm", label, due, secondsLeft, repeat }]`, soonest first |
 | `cancel(id)` | `true` if it existed. Also removes its widgets. |
+| `stopRinging()` | `[{ id, kind, label }]` of what was ringing, now stopped; `[]` if nothing rang. Cancels no job: a repeating alarm keeps its next time. |
+| `snoozeRinging(minutes?)` | Like `stopRinging()`, but it rings again in `minutes` (default 5). `[{ id, kind, label, due }]`. |
 
 - `label` is optional; use the dish or thing the user names ("Nudeln", "Pizza"), without "Timer".
 - `lang` is `"de"` (default) or `"en"`: the language of the words on the device and what it says
@@ -31,8 +33,26 @@ console.log(JSON.stringify(startTimer({ seconds: 600, label: "Nudeln" })));
   cancel "the timer" without an id, call `list()` first; if there is exactly one, cancel it, if
   there are several, ask which (by label).
 - When it is due the device rings: a beep, a spoken message, and a widget with **Stopp** and
-  **5 Min.** (snooze). The user presses them; you do nothing. A timer or alarm that was missed
-  (the agent was off) is only shown, not rung.
+  **5 Min.** (snooze). The user may press them, and may also say it (see below). A timer or alarm
+  that was missed (the agent was off) is only shown, not rung.
+
+## While something rings (or just rang)
+
+The beep goes quiet as soon as the user says the wake word, but the widget stays until you stop it.
+
+- "Stopp", "Aus", "Ist gut", "Ich bin wach", "Danke", "Ruhe": call `stopRinging()`. **Never
+  `cancel()` for this**: it would delete a repeating alarm for good.
+- "Noch fünf Minuten", "später", "schlummern": call `snoozeRinging()` (`snoozeRinging(10)` for "noch
+  zehn Minuten").
+- Only an explicit "lösch den Wecker", "keinen Wecker mehr", "der Wecker soll nicht mehr klingeln"
+  uses `cancel(id)` (find the id with `list()`).
+- If the result is empty, nothing rings: say so briefly ("Es klingelt gerade nichts.").
+- Answer with at most two words or one short sentence ("Okay.", "Bis gleich.").
+
+```js
+import { stopRinging } from "skill:timers-alarms/scripts/timers.js";
+console.log(JSON.stringify(stopRinging()));
+```
 
 ## Converting what the user says
 

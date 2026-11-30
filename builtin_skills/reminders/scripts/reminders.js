@@ -2,7 +2,7 @@
 // execute_javascript: a reminder is a scheduled call of `ring` that says the text and shows it
 // with a "done" button until the user presses it.
 //
-// Called from a script:  remind, list, cancel.
+// Called from a script:  remind, list, cancel, dismiss.
 // Called later by the harness (not by the model):  ring, done.
 
 const MODULE = "skill:reminders/scripts/reminders.js";
@@ -50,6 +50,21 @@ export function cancel(id) {
   const found = schedule.cancel(id);
   hide(`reminder-${id}`);
   return found;
+}
+
+/**
+ * Dismisses the reminders that are on the device's screen (the voice's "Erledigt"): hides their
+ * widgets. No job is cancelled, so a repeating reminder keeps its next time. Returns the ids
+ * of what was dismissed (empty if none was shown).
+ */
+export function dismiss() {
+  return device
+    .list()
+    .filter((w) => w.id.startsWith("reminder-"))
+    .map((w) => {
+      hide(w.id);
+      return w.id.slice("reminder-".length);
+    });
 }
 
 /** Called when a reminder is due: says it and shows it until the user presses "done". */
