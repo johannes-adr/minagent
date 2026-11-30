@@ -29,7 +29,9 @@ function rig(config = {}) {
     resume() {},
   };
   let state = null;
-  const c = new Controller({ send: (m) => sent.push(m), sendAudio: (b) => audio.push(b), player, onState: (s) => (state = s) }, config);
+  const media = { pauses: 0 };
+  const io = { send: (m) => sent.push(m), sendAudio: (b) => audio.push(b), player, pauseMedia: () => media.pauses++, onState: (s) => (state = s) };
+  const c = new Controller(io, config);
   const vad = new FakeVad();
   const wake = new FakeWake();
   c.setVad(vad);
@@ -39,7 +41,7 @@ function rig(config = {}) {
   const types = () => sent.map((m) => m.type);
   /** Sends `n` chunks of microphone audio (each 40 ms = 1.25 frames of the VAD) and lets the models answer. */
   const mic = async (n = 1) => { for (let i = 0; i < n; i++) { c.onMic(chunk()); await flush(); } };
-  return { c, sent, audio, player, vad, wake, types, mic, get state() { return state; } };
+  return { c, sent, audio, player, vad, wake, media, types, mic, get state() { return state; } };
 }
 
 const speakFrames = (r) => { r.vad.next = 0.9; };
@@ -427,5 +429,118 @@ describe("widgets", () => {
     r.c.onLink("offline");
     r.c.widgetEvent("w1", "stop");
     expect(r.sent.length).toBe(1);
+  });
+});
+
+describe("media in a widget", () => {
+  const speakLoud = (r) => { r.vad.next = 0.95; };
+
+  it("takes the hosts from ready and the blocked widgets from the page", () => {
+    const r = rig();
+    r.c.handleMessage({ type: "ready", agent: "x", device: "kitchen", tts_sample_rate: 24000, media_hosts: ["cdn.example"] });
+    expect(r.state.mediaHosts).toEqual(["cdn.example"]);
+    r.c.handleMessage({ type: "ready", agent: "x", device: "kitchen", tts_sample_rate: 24000 });
+    expect(r.state.mediaHosts).toEqual([]);
+    r.c.setMediaBlocked(["v"]);
+    expect(r.state.mediaBlocked).toEqual(["v"]);
+  });
+
+  it("starts no utterance and sends no microphone audio while media plays, though the VAD hears speech", async () => {
+    const r = rig();
+    r.c.setMedia(true);
+    speakLoud(r);
+    await r.mic(10);
+    expect(r.types()).toEqual([]);
+    expect(r.audio.length).toBe(0);
+    expect(r.state.phase).toBe("idle");
+    // Not even a window that is open: it closes when the media starts.
+    r.c.setMedia(false);
+    r.c.pttTap();
+    expect(r.state.phase).toBe("listening");
+    r.c.setMedia(true);
+    expect(r.state.phase).toBe("idle");
+    await r.mic(5);
+    expect(r.types()).toEqual([]);
+  });
+
+  it("does not open the follow-up window after an answer while media plays", async () => {
+    const r = rig();
+    r.c.pttTap();
+    speakFrames(r);
+    await r.mic(3);
+    silence(r);
+    await r.mic(30);
+    r.c.handleMessage({ type: "audio_start" });
+    r.c.handleMessage({ type: "done" });
+    r.c.setMedia(true);
+    r.c.handleMessage({ type: "audio_end" });
+    r.c.onDrained();
+    expect(r.state.phase).toBe("idle");
+  });
+
+  it("does not take the voice for barge-in while media plays", async () => {
+    const r = rig();
+    r.c.pttTap();
+    speakFrames(r);
+    await r.mic(3);
+    silence(r);
+    await r.mic(30);
+    r.c.handleMessage({ type: "audio_start" });
+    expect(r.state.phase).toBe("speaking");
+    r.c.setMedia(true);
+    speakLoud(r);
+    await r.mic(15);
+    expect(r.types()).toEqual(["start", "end"]); // no cancel, no new utterance
+    expect(r.state.phase).toBe("speaking");
+  });
+
+  it("keeps the wake word on, a little less sensitive, and pauses the media when it fires", async () => {
+    const r = rig({ threshold: 0.5 });
+    r.c.setMedia(true);
+    expect(r.c.detector.threshold).toBeCloseTo(0.65);
+    r.wake.next = 0.6; // enough without media, not with it
+    await r.mic(40);
+    expect(r.wake.frames).toBeGreaterThan(0);
+    expect(r.state.phase).toBe("idle");
+    expect(r.media.pauses).toBe(0);
+    r.wake.next = 0.9;
+    await r.mic(10);
+    expect(r.media.pauses).toBe(1);
+    expect(r.state.phase).toBe("listening");
+    expect(r.state.listenKind).toBe("wake");
+    expect(r.c.detector.threshold).toBe(0.5);
+    // Now it listens as usual.
+    r.wake.next = 0;
+    speakLoud(r);
+    await r.mic(4);
+    expect(r.types()).toEqual(["start"]);
+  });
+
+  it("pauses the media for the talk button too, and a new threshold keeps the boost", () => {
+    const r = rig();
+    r.c.setMedia(true);
+    r.c.pttTap();
+    expect(r.media.pauses).toBe(1);
+    expect(r.state.listenKind).toBe("tap");
+    r.c.setMedia(true);
+    r.c.setThreshold(0.8);
+    expect(r.c.detector.threshold).toBeCloseTo(0.95);
+  });
+
+  it("leaves the media paused when an answer comes", async () => {
+    const r = rig();
+    r.c.setMedia(true);
+    r.c.onWake(0.9);
+    speakFrames(r);
+    await r.mic(3);
+    silence(r);
+    await r.mic(30);
+    r.c.handleMessage({ type: "audio_start" });
+    r.c.handleMessage({ type: "done" });
+    r.c.handleMessage({ type: "audio_end" });
+    r.c.onDrained();
+    expect(r.media.pauses).toBe(1);
+    expect(r.c.mediaPlaying).toBe(false);
+    expect(r.state.phase).toBe("listening"); // the usual follow-up window
   });
 });

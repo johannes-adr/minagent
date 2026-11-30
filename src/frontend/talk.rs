@@ -35,6 +35,12 @@
 //! widget's `on` names for the action, with the rights of the widget (none, unless a
 //! scheduled job showed it), and nobody is asked.
 //!
+//! Media is the one thing that loads from outside: `<video data-src="https://...">` (and
+//! `<audio>`) plays if its host is in `talk.media_hosts`, which `ready` carries as `media_hosts`
+//! and `device.show` enforces as well. `data-on-ended="x"` sends `widget_event` `{id, action:
+//! "x"}` when it ends. While media plays the page does not start utterances (the wake word
+//! still works and pauses it); the media's sound never goes to the server.
+//!
 //! Every device has a conversation of its own, in parallel to the chat and the webhook runs
 //! (it takes one of the `max_parallel` slots while the agent works). It continues for
 //! `talk.idle_minutes` after the last answer, also across reconnects, and is saved like
@@ -519,6 +525,7 @@ impl Talk {
             "device": connection.device.name,
             "tts_sample_rate": live::RATE,
             "now": now_ms(),
+            "media_hosts": self.factory.config().talk_media_hosts(),
         }));
         connection.hub().resend_widgets();
         let conversation = connection.conversation.clone();
@@ -637,7 +644,10 @@ impl DeviceLink for Talk {
     }
 
     fn show(&self, device: &str, widget: Widget) -> Result<(), String> {
-        self.known(device)?.hub().show(widget)
+        let conversation = self.known(device)?;
+        // The page refuses media on other hosts anyway; this tells the script why nothing plays.
+        crate::widgets::check_media(&widget.html, &self.factory.config().talk_media_hosts())?;
+        conversation.hub().show(widget)
     }
 
     fn hide(&self, device: &str, id: &str) -> Result<bool, String> {
@@ -1297,11 +1307,17 @@ mod tests {
     }
 
     async fn rig(turns: Vec<Vec<MockStreamEvent>>, slots: usize) -> Rig {
+        rig_with(turns, slots, "{}").await
+    }
+
+    /// A rig whose `settings.json` is `settings`.
+    async fn rig_with(turns: Vec<Vec<MockStreamEvent>>, slots: usize, settings: &str) -> Rig {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!("agent_talk_{}_{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("settings.json"), settings).unwrap();
         let model = MockCompletionModel::from_stream_turns(turns);
         let config = Config::load_from(&dir.join("settings.json")).unwrap();
         let factory = Factory::for_test(config, model.clone().into(), dir.clone());
@@ -1562,6 +1578,28 @@ mod tests {
         assert_eq!(gone, json!({"type": "widget_remove", "id": "w1"}));
         assert_eq!(rig.talk.hide("kitchen", "w1"), Ok(false));
         assert!(rig.talk.show("attic", widget("w2")).unwrap_err().contains("unknown device"));
+    }
+
+    /// `ready` tells the page which media hosts it may play from, and `device.show` refuses other hosts.
+    #[cfg(feature = "javascript")]
+    #[tokio::test]
+    async fn media_hosts_go_to_the_page_and_limit_what_widgets_may_show() {
+        let media = |src: &str| Widget { html: format!("<video data-src=\"{src}\" data-on-ended=\"close\"></video>"), ..widget("v") };
+        let none = rig(vec![], 4).await;
+        let (_ws, ready) = connect(&none).await;
+        assert_eq!(ready["media_hosts"], json!([]));
+        let err = none.talk.show("kitchen", media("https://cdn.example/a.mp4")).unwrap_err();
+        assert!(err.contains("talk.media_hosts") && err.contains("cdn.example"), "{err}");
+        assert!(none.talk.show("kitchen", widget("plain")).is_ok());
+        assert_eq!(none.talk.widgets("kitchen").unwrap().len(), 1);
+
+        let rig = rig_with(vec![], 4, r#"{"talk": {"media_hosts": ["CDN.example"]}}"#).await;
+        let (_ws, ready) = connect(&rig).await;
+        assert_eq!(ready["media_hosts"], json!(["cdn.example"]));
+        assert!(rig.talk.show("kitchen", media("https://cdn.example/a.mp4")).is_ok());
+        assert!(rig.talk.show("kitchen", media("http://cdn.example/a.mp4")).is_err());
+        assert!(rig.talk.show("kitchen", media("https://evil.example/a.mp4")).is_err());
+        assert_eq!(rig.talk.widgets("kitchen").unwrap().len(), 1);
     }
 
     /// A touch on a widget calls the function its `on` names, with the widget's rights and context.

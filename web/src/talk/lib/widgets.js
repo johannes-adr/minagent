@@ -2,6 +2,9 @@
 // The page treats it as untrusted: `sanitize` rebuilds it from a small whitelist (no scripts,
 // styles, links or event handlers), and the only behaviour comes from three generic
 // conventions: `<time data-countdown>`, `<time data-clock>` and `<button data-action>`.
+// Media is the exception that loads from outside: `<video data-src>` and `<audio data-src>`
+// stay only for an https URL on one of the configured `media_hosts` (the server's setting
+// `talk.media_hosts`); the page itself makes the real element from them (see media.js).
 
 const TIME = ["data-countdown", "data-clock", "datetime"];
 /** The tags that may stay, and their attributes. */
@@ -9,7 +12,10 @@ const ALLOWED = {
   div: [], p: [], span: [], h1: [], h2: [], h3: [], ul: [], ol: [], li: [], strong: [], em: [], br: [],
   time: TIME,
   button: ["data-action"],
+  video: ["data-src", "data-on-ended"],
+  audio: ["data-src", "data-on-ended"],
 };
+const MEDIA = new Set(["video", "audio"]);
 const VOID = new Set(["br"]);
 /** Tags whose content goes with them. */
 const DROP_CONTENT = new Set(["script", "style", "iframe", "object", "embed", "template", "noscript", "textarea", "title", "svg", "math"]);
@@ -20,21 +26,43 @@ const MAX_HTML = 16 * 1024;
 const TOKEN = /<!--[\s\S]*?-->|<(\/?)([a-zA-Z][a-zA-Z0-9]*)((?:\s+[^\s"'<>/=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'<>`=]+))?)*)\s*\/?>|<|[^<]+/g;
 const ATTRIBUTE = /([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>`=]+)))?/g;
 
+/** Whether `source` is an https URL, without credentials, on one of `hosts` (the server checks the same). */
+export function mediaAllowed(source, hosts) {
+  if (!/^https:\/\/[^\s"'<>`\\]+$/.test(source)) return false;
+  try {
+    const url = new URL(source);
+    return url.protocol === "https:" && !url.username && !url.password && hosts.some((h) => h.toLowerCase() === url.hostname);
+  } catch {
+    return false;
+  }
+}
+
+/** Whether `value` is fine for attribute `key`. */
+function harmless(key, value, hosts) {
+  if (key === "data-src") return mediaAllowed(value, hosts);
+  return (key === "data-action" || key === "data-on-ended" ? NAME_VALUE : TIME_VALUE).test(value);
+}
+
 /** The attributes of a tag that are allowed and have a harmless value, as ` name="value"`. */
-function attributes(tag, raw) {
+function attributes(tag, raw, hosts) {
   let out = "";
   for (const [, name, a, b, c] of raw.matchAll(ATTRIBUTE)) {
     const key = name.toLowerCase();
     const value = a ?? b ?? c ?? "";
     if (!ALLOWED[tag].includes(key)) continue;
-    if (!(key === "data-action" ? NAME_VALUE : TIME_VALUE).test(value)) continue;
+    if (!harmless(key, value, hosts)) continue;
+    if (out.includes(` ${key}=`)) continue;
     out += ` ${key}="${value}"`;
   }
   return out;
 }
 
-/** `html` rebuilt from the whitelist: other tags are dropped (their text stays), scripts and styles with their content. */
-export function sanitize(html) {
+/**
+ * `html` rebuilt from the whitelist: other tags are dropped (their text stays), scripts and styles
+ * with their content. `mediaHosts` are the hosts a `<video>` or `<audio>` may load from; one with
+ * another source, or none, is dropped.
+ */
+export function sanitize(html, { mediaHosts = [] } = {}) {
   const text = String(html ?? "").slice(0, MAX_HTML);
   const open = [];
   let out = "";
@@ -61,9 +89,15 @@ export function sanitize(html) {
       out += open.splice(at).reverse().map((n) => `</${n}>`).join("");
     } else if (VOID.has(name)) {
       out += `<${name}>`;
+    } else if (MEDIA.has(name)) {
+      const kept = attributes(name, raw ?? "", mediaHosts);
+      if (kept.includes(" data-src=")) {
+        open.push(name);
+        out += `<${name}${kept}>`;
+      }
     } else {
       open.push(name);
-      out += `<${name}${attributes(name, raw ?? "")}>`;
+      out += `<${name}${attributes(name, raw ?? "", mediaHosts)}>`;
     }
   }
   return out + open.reverse().map((n) => `</${n}>`).join("");

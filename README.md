@@ -100,7 +100,7 @@ Each thing is in one place:
   "context_window": null,
   "max_parallel": 4,
   "timezone": "Europe/Berlin",
-  "talk": {"idle_minutes": 10},
+  "talk": {"idle_minutes": 10, "media_hosts": ["tagesschau-progressive.ard-mcdn.de"]},
   "javascript": {"allowed_hosts": ["paperless.local"], "allow_writes": false}
 }
 ```
@@ -113,6 +113,7 @@ A setting can be overridden by an environment variable (useful in Docker); the v
 | `max_parallel` | `AGENT_MAX_PARALLEL` | conversations working at once (default 4) |
 | `timezone` | `AGENT_TIMEZONE` | IANA name for scheduled jobs and the voice agent's clock (default: the system's) |
 | `talk.idle_minutes` | `AGENT_TALK_IDLE_MINUTES` | how long a spoken conversation continues (default 5) |
+| `talk.media_hosts` | `AGENT_TALK_MEDIA_HOSTS` | comma separated hosts a widget may play video or audio from on a voice device (default none) |
 | `javascript.allowed_hosts` | `AGENT_JS_ALLOWED_HOSTS` | comma separated hosts scripts may reach without asking |
 | `javascript.allow_writes` | `AGENT_JS_ALLOW_WRITES` | `1`: writes to those hosts need no approval |
 

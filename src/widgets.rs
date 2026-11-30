@@ -85,6 +85,75 @@ pub fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_ID && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
 }
 
+/// The `data-src` of every `<video>` and `<audio>` in `html`. The page builds the real media
+/// element from it, so this is what a widget makes the device load.
+pub fn media_sources(html: &str) -> Vec<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut sources = Vec::new();
+    for tag in ["<video", "<audio"] {
+        let mut from = 0;
+        while let Some(at) = lower[from..].find(tag) {
+            let start = from + at + tag.len();
+            from = start;
+            // `<videos>` is not a video; the name ends at whitespace, `/` or `>`.
+            if !lower[start..].starts_with(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>') {
+                continue;
+            }
+            let end = start + lower[start..].find('>').unwrap_or(lower.len() - start);
+            sources.push(attribute(&html[start..end], "data-src").unwrap_or_default());
+        }
+    }
+    sources
+}
+
+/// The value of attribute `name` in the text of a tag (quoted or not); `None` if it has none.
+fn attribute(tag: &str, name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(at) = lower[from..].find(name) {
+        let start = from + at;
+        from = start + name.len();
+        let before_ok = lower[..start].ends_with(|c: char| c.is_ascii_whitespace() || c == '"' || c == '\'');
+        let rest = tag[from..].trim_start();
+        let Some(value) = rest.strip_prefix('=').filter(|_| before_ok) else { continue };
+        let value = value.trim_start();
+        return Some(match value.chars().next() {
+            Some(q @ ('"' | '\'')) => value[1..].split(q).next().unwrap_or_default().to_owned(),
+            _ => value.split(|c: char| c.is_ascii_whitespace()).next().unwrap_or_default().to_owned(),
+        });
+    }
+    None
+}
+
+/// Whether `source` is an https URL on one of `hosts` (the setting `talk.media_hosts`). The
+/// page applies the same rule, since it is the one that sanitizes.
+pub fn media_allowed(source: &str, hosts: &[String]) -> bool {
+    let Ok(url) = reqwest::Url::parse(source) else { return false };
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.host_str().is_some_and(|host| hosts.iter().any(|h| h.eq_ignore_ascii_case(host)))
+}
+
+/// Refuses a widget whose video or audio is not on an allowed host, naming the setting, so
+/// that the script (and the model behind it) learns what to ask the user for.
+pub fn check_media(html: &str, hosts: &[String]) -> Result<(), String> {
+    for source in media_sources(html) {
+        if media_allowed(&source, hosts) {
+            continue;
+        }
+        let shown: String = source.chars().take(120).collect();
+        let host = reqwest::Url::parse(&source).ok().and_then(|u| u.host_str().map(str::to_owned));
+        return Err(match host {
+            Some(host) if source.starts_with("https:") => format!(
+                "the widget's media host {host:?} is not allowed: add it to `talk.media_hosts` (settings page, or AGENT_TALK_MEDIA_HOSTS)"
+            ),
+            _ => format!("the widget's media source {shown:?} must be an https URL on a host of `talk.media_hosts`"),
+        });
+    }
+    Ok(())
+}
+
 /// The active widgets of one device, in the order they were first shown.
 #[derive(Default)]
 pub struct Widgets(Vec<Widget>);
@@ -168,6 +237,35 @@ mod tests {
         assert!(widgets.put(widget("one-too-many")).unwrap_err().contains("at most"));
         // Replacing is fine when the device is full.
         assert!(widgets.put(widget("w0")).is_ok());
+    }
+
+    fn hosts(list: &[&str]) -> Vec<String> {
+        list.iter().map(|h| h.to_string()).collect()
+    }
+
+    #[test]
+    fn media_sources_are_found_in_video_and_audio_tags() {
+        let html = r#"<h2>x</h2><VIDEO data-src="https://a.example/v.mp4" data-on-ended="close"></VIDEO><audio class=x data-src='https://b.example/a.mp3'/><videos data-src="https://c/">"#;
+        assert_eq!(media_sources(html), ["https://a.example/v.mp4", "https://b.example/a.mp3"]);
+        // A media tag without a source is reported as an empty one, so that it is refused.
+        assert_eq!(media_sources("<video></video>"), [""]);
+        assert!(media_sources("<p data-src=\"https://a.example\">x</p><button data-action=video>x</button>").is_empty());
+    }
+
+    #[test]
+    fn only_https_media_on_allowed_hosts_pass() {
+        let allowed = hosts(&["cdn.example"]);
+        let ok = |src: &str| check_media(&format!("<video data-src=\"{src}\"></video>"), &allowed);
+        assert!(ok("https://cdn.example/a/b.mp4").is_ok());
+        assert!(ok("https://CDN.example:8443/b.mp4?x=1").is_ok());
+        assert!(check_media("<p>no media</p>", &[]).is_ok());
+        assert!(ok("https://other.example/b.mp4").unwrap_err().contains("talk.media_hosts"));
+        assert!(ok("https://other.example/b.mp4").unwrap_err().contains("other.example"));
+        for bad in ["http://cdn.example/b.mp4", "//cdn.example/b.mp4", "javascript:alert(1)", "https://cdn.example@evil.example/b.mp4", "https://evil.example\\@cdn.example/", "", "cdn.example/b.mp4"] {
+            assert!(ok(bad).is_err(), "{bad}");
+        }
+        // With no hosts configured nothing passes.
+        assert!(check_media("<audio data-src=\"https://cdn.example/a.mp3\"></audio>", &[]).is_err());
     }
 
     #[test]

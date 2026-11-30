@@ -22,7 +22,10 @@
   },
   "max_parallel": 4,
   "talk": {
-    "idle_minutes": 10
+    "idle_minutes": 10,
+    "media_hosts": [
+      "tagesschau-progressive.ard-mcdn.de"
+    ]
   },
   "timezone": "Europe/Berlin"
 }

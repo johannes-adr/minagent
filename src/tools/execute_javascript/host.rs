@@ -609,4 +609,116 @@ mod tests {
         let bad = run("import { remind } from 'skill:reminders/scripts/reminders.js'; remind({ text: 'x' });").await;
         assert!(bad.starts_with("error") && bad.contains("exactly one"), "{bad}");
     }
+
+    /// The tagesschau skill on a fake API (the tests never reach tagesschau.de): which paths it
+    /// asks for, what it makes of the answers and the video widget it shows.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_tagesschau_skill_reads_the_api_and_shows_the_newest_100_seconds() {
+        crate::tools::skills::Skills::load(&modules::skills_root()).unwrap();
+        let (host, fake, _) = rig("tagesschau");
+        let run = |code: String| {
+            let host = host.clone();
+            async move {
+                let local = Local { host: Some(host), device: Some("kitchen".into()), rights: Rights::default(), later: false };
+                super::super::run(code, Duration::from_secs(10), Arc::new(Settings::default()), SkillFilter::All, local).await.unwrap()
+            }
+        };
+        let streams = |name: &str| {
+            format!(
+                "{{h264s: 'http://cdn.test/{name}-s.mp4', h264m: 'http://cdn.test/{name}-m.mp4', h264xl: 'https://cdn.test/{name}-xl.mp4', adaptivestreaming: 'https://hls.test/{name}.m3u8'}}"
+            )
+        };
+        let fake_api = format!(
+            r#"const paths = [];
+            const items = {{
+              '/search/?searchText=100%20sekunden&pageSize=10': {{ searchResults: [
+                {{ type: 'video', title: 'tagesschau in 100 Sekunden', date: '2026-11-30T15:06:19.472+01:00', streams: {older} }},
+                {{ type: 'video', title: 'tagesschau in 100 Sekunden', date: '2026-11-30T21:56:33.565+01:00', streams: {newest} }},
+                {{ type: 'video', title: 'tagesschau in 100 Sekunden', date: '2026-12-01T07:00:00.000+01:00', streams: {{ adaptivestreaming: 'https://hls.test/x.m3u8' }} }},
+                {{ type: 'video', title: 'tagesschau in 100 Sekunden extra', date: '2026-12-02T07:00:00.000+01:00', streams: {older} }},
+                {{ type: 'story', title: 'tagesschau in 100 Sekunden', date: '2026-12-02T07:00:00.000+01:00', streams: {{}} }},
+              ] }},
+              '/homepage': {{ news: [
+                {{ title: 'Eins', topline: 'Oben', firstSentence: 'Erster Satz.', date: '2026-11-30T20:00:00+01:00', ressort: 'inland', shareURL: 'https://www.tagesschau.de/eins' }},
+                {{ firstSentence: 'ohne Titel' }},
+                {{ title: 'Zwei', date: '2026-11-30T19:00:00+01:00', detailsweb: 'https://www.tagesschau.de/zwei' }},
+              ] }},
+              '/news/?ressort=sport&regions=3': {{ news: [{{ title: 'Sport in Berlin', shareURL: 'u' }}] }},
+            }};
+            globalThis.fetch = async (url) => {{
+              const path = url.replace('https://www.tagesschau.de/api2u', '');
+              paths.push(path);
+              if (!(path in items)) return {{ ok: false, status: 404, json: async () => ({{}}) }};
+              return {{ ok: true, status: 200, json: async () => items[path] }};
+            }};"#,
+            older = streams("older"),
+            newest = streams("newest"),
+        );
+        let m = "skill:tagesschau/scripts/tagesschau.js";
+
+        let out = run(format!(
+            "{fake_api}\nconst t = await import('{m}');\n\
+             console.log(JSON.stringify(await t.news()));\n\
+             console.log(JSON.stringify(await t.news({{ ressort: 'Sport', region: 'Berlin', limit: 3 }})));\n\
+             console.log(JSON.stringify(await t.latest100s()));\n\
+             for (const bad of [{{ ressort: 'politik' }}, {{ region: 17 }}, {{ region: 'Atlantis' }}]) {{ try {{ await t.news(bad); }} catch (e) {{ console.log(e.message); }} }}\n\
+             console.log(paths.join(' '));"
+        ))
+        .await;
+        let lines: Vec<&str> = out.lines().skip(2).collect(); // "ok", "stdout:"
+        let list: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 2, "{out}"); // the item without a title is left out
+        assert_eq!(list[0], json!({"title": "Eins", "topline": "Oben", "firstSentence": "Erster Satz.", "date": "2026-11-30T20:00:00+01:00", "ressort": "inland", "url": "https://www.tagesschau.de/eins"}));
+        assert_eq!((list[1]["url"].as_str(), list[1]["topline"].as_str()), (Some("https://www.tagesschau.de/zwei"), Some("")));
+        assert_eq!(lines[1], r#"[{"title":"Sport in Berlin","topline":"","firstSentence":"","ressort":"","url":"u"}]"#, "{out}");
+        // The newest episode that has an MP4; http becomes https, the medium quality wins.
+        assert_eq!(lines[2], r#"{"title":"tagesschau in 100 Sekunden","date":"2026-11-30T21:56:33.565+01:00","url":"https://cdn.test/newest-m.mp4"}"#, "{out}");
+        assert!(lines[3].contains("ressort must be one of") && lines[4].contains("region must be 1-16") && lines[5].contains("region must be 1-16"), "{out}");
+        assert_eq!(lines[6], "/homepage /news/?ressort=sport&regions=3 /search/?searchText=100%20sekunden&pageSize=10", "{out}");
+
+        // Playing it shows a video widget with a close button, and answers with the time.
+        let out = run(format!("{fake_api}\nconst t = await import('{m}');\nconsole.log(JSON.stringify(await t.play100s()));")).await;
+        assert!(out.contains(r#"{"date":"2026-11-30T21:56:33.565+01:00","time":"21:56"}"#), "{out}");
+        let widget = fake.widgets.lock().unwrap().iter().find(|(_, w)| w.id == "tagesschau-100s").unwrap().1.clone();
+        assert_eq!(crate::widgets::media_sources(&widget.html), ["https://cdn.test/newest-m.mp4"], "{}", widget.html);
+        assert!(widget.html.contains(r#"data-on-ended="close""#) && widget.html.contains(r#"data-action="close""#), "{}", widget.html);
+        assert_eq!(widget.handler("close"), Some(("skill:tagesschau/scripts/tagesschau.js", "close")));
+        assert!(crate::widgets::check_media(&widget.html, &["cdn.test".into()]).is_ok());
+        assert!(crate::widgets::check_media(&widget.html, &[]).is_err());
+
+        // The button (or the end of the video) takes it off again, without any rights.
+        let call = Call {
+            module: m.into(),
+            function: "close".into(),
+            args: widget.args.clone(),
+            context: json!({"id": widget.id, "device": "kitchen", "action": "close"}),
+            device: Some("kitchen".into()),
+            rights: widget.rights.clone(),
+        };
+        assert!(invoke_with(Some(host.clone()), call).await.starts_with("ok"));
+        assert!(fake.widgets.lock().unwrap().is_empty());
+
+        // An API that is down is an error with the status, not a widget.
+        let out = run("globalThis.fetch = async () => ({ ok: false, status: 503 });\n\
+             const t = await import('skill:tagesschau/scripts/tagesschau.js'); await t.play100s();".into()).await;
+        assert!(out.starts_with("error") && out.contains("HTTP 503"), "{out}");
+        assert!(fake.widgets.lock().unwrap().is_empty());
+    }
+
+    /// Manual check against the real API: `cargo test live_tagesschau -- --ignored --nocapture`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the network"]
+    async fn live_tagesschau() {
+        crate::tools::skills::Skills::load(&modules::skills_root()).unwrap();
+        let (host, _, _) = rig("tagesschau-live");
+        let rights = Rights { hosts: vec!["www.tagesschau.de".into()], writes: false };
+        let local = Local { host: Some(host), device: Some("kitchen".into()), rights, later: false };
+        let code = "import { news, latest100s } from 'skill:tagesschau/scripts/tagesschau.js';\n\
+                    const v = await latest100s(); console.log(v.title, v.date, v.url.split('/')[2]);\n\
+                    const n = await news({ ressort: 'inland', limit: 3 }); console.log(n.length, n[0].title);\n\
+                    console.log((await news()).length);";
+        let out = super::super::run(code.into(), Duration::from_secs(30), Arc::new(Settings::default()), SkillFilter::All, local).await.unwrap();
+        println!("{out}");
+        assert!(out.starts_with("ok") && out.contains("tagesschau in 100 Sekunden"), "{out}");
+    }
 }

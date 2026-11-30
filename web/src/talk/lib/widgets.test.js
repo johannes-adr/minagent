@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { clockText, countdownText, parseTime, sanitize, tick } from "./widgets.js";
+import { clockText, countdownText, mediaAllowed, parseTime, sanitize, tick } from "./widgets.js";
 
 describe("sanitize", () => {
   it("keeps the simple markup of a widget", () => {
@@ -41,6 +41,43 @@ describe("sanitize", () => {
     expect(sanitize('<p>"quoted" &amp; fine</p>')).toBe('<p>"quoted" &amp; fine</p>');
     expect(sanitize("<<p>x</p>")).toBe("&lt;<p>x</p>");
     expect(sanitize(null)).toBe("");
+  });
+});
+
+describe("media", () => {
+  const hosts = ["cdn.example"];
+  const video = (src, extra = "") => `<video data-src="${src}"${extra}></video>`;
+
+  it("keeps video and audio only for https URLs on an allowed host", () => {
+    const ok = video("https://cdn.example/a/b.mp4?x=1", ' data-on-ended="close"');
+    expect(sanitize(ok, { mediaHosts: hosts })).toBe(ok);
+    expect(sanitize('<audio data-src="https://CDN.example:8443/a.mp3"></audio>', { mediaHosts: hosts })).toBe('<audio data-src="https://CDN.example:8443/a.mp3"></audio>');
+    expect(sanitize(`<h2>x</h2>${ok}<button data-action="close">Zu</button>`, { mediaHosts: hosts })).toBe(`<h2>x</h2>${ok}<button data-action="close">Zu</button>`);
+  });
+
+  it("drops media on other hosts, other schemes, without a source or without any allowed host", () => {
+    for (const src of ["https://evil.example/a.mp4", "http://cdn.example/a.mp4", "//cdn.example/a.mp4", "javascript:alert(1)", "https://cdn.example@evil.example/a.mp4", "https://evil.example\\@cdn.example/", "https://cdn.example.evil.example/a.mp4", "data:video/mp4;base64,AAAA", "cdn.example/a.mp4"]) {
+      expect(sanitize(`<p>a</p>${video(src)}<p>b</p>`, { mediaHosts: hosts }), src).toBe("<p>a</p><p>b</p>");
+    }
+    expect(sanitize("<video></video>x", { mediaHosts: hosts })).toBe("x");
+    expect(sanitize(video("https://cdn.example/a.mp4"))).toBe("");
+    expect(sanitize(video("https://cdn.example/a.mp4"), { mediaHosts: [] })).toBe("");
+    // The content of a dropped tag goes with the tag's markup, not its text.
+    expect(sanitize('<video data-src="https://evil.example/a.mp4"><source src="https://evil.example/b.mp4">sorry</video>', { mediaHosts: hosts })).toBe("sorry");
+  });
+
+  it("allows nothing else on media: no src, controls, poster or handlers", () => {
+    const html = '<video src="https://cdn.example/a.mp4" data-src="https://cdn.example/a.mp4" autoplay controls poster="https://evil.example/p.png" onerror="x()" data-on-ended="a b"></video>';
+    expect(sanitize(html, { mediaHosts: hosts })).toBe('<video data-src="https://cdn.example/a.mp4"></video>');
+    // data-src and data-on-ended mean nothing on other tags.
+    expect(sanitize('<p data-src="https://cdn.example/a.mp4" data-on-ended="x">t</p>', { mediaHosts: hosts })).toBe("<p>t</p>");
+  });
+
+  it("checks hosts the way the server does", () => {
+    expect(mediaAllowed("https://cdn.example/x", hosts)).toBe(true);
+    expect(mediaAllowed("https://cdn.example", [])).toBe(false);
+    expect(mediaAllowed("https://user:pw@cdn.example/x", hosts)).toBe(false);
+    expect(mediaAllowed("https://cdn.example/x y", hosts)).toBe(false);
   });
 });
 

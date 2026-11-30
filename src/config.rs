@@ -138,6 +138,13 @@ pub const SETTINGS: &[Setting] = &[
         doc: "Voice devices (/api/talk): how many minutes a spoken conversation continues after the last answer; then the next utterance starts a new session. Empty means 5",
     },
     Setting {
+        name: "talk.media_hosts",
+        env: "AGENT_TALK_MEDIA_HOSTS",
+        kind: "list",
+        example: "[\"tagesschau-progressive.ard-mcdn.de\"]",
+        doc: "Voice devices: comma-separated hosts a widget may load video or audio from (`<video data-src=\"https://...\">`); the page plays only https media from these hosts and device.show refuses others. Empty (the default) means no media. Devices read it when they connect",
+    },
+    Setting {
         name: "javascript.allowed_hosts",
         env: "AGENT_JS_ALLOWED_HOSTS",
         kind: "list",
@@ -680,6 +687,16 @@ impl Config {
         }
     }
 
+    /// The hosts widgets may load video and audio from (`talk.media_hosts`), lower case.
+    pub fn talk_media_hosts(&self) -> Vec<String> {
+        self.text("talk.media_hosts")
+            .unwrap_or_default()
+            .split(',')
+            .map(|host| host.trim().to_ascii_lowercase())
+            .filter(|host| !host.is_empty())
+            .collect()
+    }
+
     /// The time zone of scheduled jobs (`timezone`, else the system's).
     #[cfg(feature = "javascript")]
     pub fn timezone(&self) -> Result<jiff::tz::TimeZone, String> {
@@ -921,6 +938,16 @@ mod tests {
         assert_eq!(config.max_parallel(), Ok(9));
         let listed = entry(&config, "max_parallel");
         assert_eq!((&listed["source"], &listed["value"], &listed["env"]), (&json!("env"), &json!("9"), &json!("AGENT_MAX_PARALLEL")));
+    }
+
+    #[test]
+    fn media_hosts_come_from_the_file_or_the_variable() {
+        let (mut config, _) = project("media", r#"{"talk": {"media_hosts": [" CDN.Example ", "b.test"]}}"#, "");
+        assert_eq!(config.talk_media_hosts(), ["cdn.example", "b.test"]);
+        config.env.insert("AGENT_TALK_MEDIA_HOSTS".into(), "x.test, ,Y.test".into());
+        assert_eq!(config.talk_media_hosts(), ["x.test", "y.test"]);
+        let (config, _) = project("nomedia", "{}", "");
+        assert!(config.talk_media_hosts().is_empty());
     }
 
     #[test]

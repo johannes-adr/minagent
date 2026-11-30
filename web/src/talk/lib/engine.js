@@ -3,6 +3,7 @@
 import captureUrl from "../worklets/capture.worklet.js?worker&url";
 import playbackUrl from "../worklets/playback.worklet.js?worker&url";
 import { Controller } from "./controller.js";
+import { Media } from "./media.js";
 import { Player } from "./player.js";
 import { socketUrl } from "./protocol.js";
 import { TalkSocket } from "./socket.js";
@@ -27,10 +28,18 @@ export class Engine {
         send: (message) => this.socket?.send(message),
         sendAudio: (buffer) => this.socket?.sendAudio(buffer),
         player: this.player,
+        pauseMedia: () => this.media.pause(),
         onState,
       },
       { threshold: settings.threshold, bargeIn: settings.bargeIn !== false },
     );
+    // The video and audio of widgets; the Widgets component hands it what it renders.
+    this.media = new Media({
+      onPlaying: (playing) => this.controller.setMedia(playing),
+      onEnded: (id, action) => this.controller.widgetEvent(id, action),
+      onBlocked: (ids) => this.controller.setMediaBlocked(ids),
+      onError: (notice) => this.controller.set({ notice }),
+    });
     this.socket = null;
     this.mic = null;
     this.ort = null;

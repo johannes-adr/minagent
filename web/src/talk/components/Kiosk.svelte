@@ -87,7 +87,14 @@
     {#if view?.notice}<p class="notice">{view.notice}</p>{/if}
   </section>
 
-  <Widgets widgets={view?.widgets ?? []} offset={view?.clockOffset ?? 0} onaction={(id, action) => current()?.controller.widgetEvent(id, action)} />
+  <Widgets
+    widgets={view?.widgets ?? []}
+    offset={view?.clockOffset ?? 0}
+    media={() => current()?.media}
+    mediaHosts={view?.mediaHosts ?? []}
+    blocked={view?.mediaBlocked ?? []}
+    hold={phase === "thinking" || phase === "speaking"}
+    onaction={(id, action) => current()?.controller.widgetEvent(id, action)} />
 
   <footer>
     <div class="hint">{hint}</div>

@@ -39,6 +39,8 @@ const BUILTIN: &[(&str, &str)] = &[
     builtin!("paperless/references/recipes.md"),
     builtin!("paperless/references/automation.md"),
     builtin!("paperless/references/rest-api.md"),
+    builtin!("tagesschau/SKILL.md"),
+    builtin!("tagesschau/scripts/tagesschau.js"),
     builtin!("timers-alarms/SKILL.md"),
     builtin!("timers-alarms/scripts/timers.js"),
     builtin!("reminders/SKILL.md"),
@@ -365,7 +367,7 @@ mod tests {
         let skills = Skills::load(&dir).unwrap();
         assert!(skills.warnings.is_empty(), "{:?}", skills.warnings);
         let names: Vec<_> = skills.skills.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["creating-skills", "paperless", "reminders", "timers-alarms"]);
+        assert_eq!(names, ["creating-skills", "paperless", "reminders", "tagesschau", "timers-alarms"]);
         for (path, _) in BUILTIN {
             assert!(dir.join(path).is_file(), "{path}");
         }
@@ -393,7 +395,7 @@ mod tests {
         let skills = Skills::load(&dir).unwrap();
         assert!(!dir.join("using-skills").exists());
         let names: Vec<_> = skills.skills.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["creating-skills", "paperless", "reminders", "timers-alarms"]);
+        assert_eq!(names, ["creating-skills", "paperless", "reminders", "tagesschau", "timers-alarms"]);
         let _ = fs::remove_dir_all(&dir);
     }
 }
