@@ -32,7 +32,7 @@
 
     <label class="check">
       <input type="checkbox" checked={app.settings.bargeIn} onchange={(e) => update({ bargeIn: e.currentTarget.checked })} />
-      Speaking interrupts the voice <span class="muted">(needs a speakerphone with echo cancellation; otherwise the voice interrupts itself: turn this off and use the wake word)</span>
+      Speaking interrupts the voice <span class="muted">(only with a speakerphone or headset with echo cancellation; otherwise the voice hears and interrupts itself. The wake word always interrupts.)</span>
     </label>
 
     <p class="muted">Device: {app.view?.device || "-"} / agent: {app.view?.agent || "-"} / voice activity: {app.view?.vad ?? "off"}</p>

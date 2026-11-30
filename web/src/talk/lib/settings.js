@@ -6,8 +6,15 @@ import { DEFAULT_MODEL, MODELS } from "./wakeword.js";
 const KEY = "talk";
 export const THRESHOLD = { min: 0.2, max: 0.95, step: 0.05, default: 0.5 };
 
+/**
+ * Version 2: interrupting the voice by speaking (`bargeIn`) is off unless chosen. Without a
+ * speakerphone the microphone hears the voice itself and it interrupts itself; the wake word
+ * always interrupts. A `bargeIn` saved by version 1 was its old default, so it is not kept.
+ */
+const VERSION = 2;
+
 export function defaults() {
-  return { token: "", model: DEFAULT_MODEL, threshold: THRESHOLD.default, bargeIn: true };
+  return { v: VERSION, token: "", model: DEFAULT_MODEL, threshold: THRESHOLD.default, bargeIn: false };
 }
 
 export function sanitize(raw) {
@@ -15,7 +22,7 @@ export function sanitize(raw) {
   if (raw && typeof raw === "object") {
     if (typeof raw.token === "string") out.token = raw.token.trim();
     if (MODELS.includes(raw.model)) out.model = raw.model;
-    if (typeof raw.bargeIn === "boolean") out.bargeIn = raw.bargeIn;
+    if (raw.v === VERSION && typeof raw.bargeIn === "boolean") out.bargeIn = raw.bargeIn;
     const t = Number(raw.threshold);
     if (Number.isFinite(t)) out.threshold = Math.min(THRESHOLD.max, Math.max(THRESHOLD.min, t));
   }

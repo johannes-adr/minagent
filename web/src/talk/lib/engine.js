@@ -31,7 +31,7 @@ export class Engine {
         pauseMedia: () => this.media.pause(),
         onState,
       },
-      { threshold: settings.threshold, bargeIn: settings.bargeIn !== false },
+      { threshold: settings.threshold, bargeIn: settings.bargeIn === true },
     );
     // The video and audio of widgets; the Widgets component hands it what it renders.
     this.media = new Media({
