@@ -29,9 +29,10 @@ export const base = (path) => path.split("/").pop();
 export const agentTemplate = (name) => `---
 name: ${name}
 description: What this agent is for, in one line.
-# llm: openai/gpt-5.5-mini        # <connection>/<model>; default: the configured model
+# <connection>/<model>; the connections are in the settings
+llm: openai/gpt-5.5-mini
 # tools: [use_skill, ask_user]    # default: all tools
-# skills: [paperless]             # default: the configured ones
+# skills: [paperless]             # the only skills; default: all (or disabled_skills: [..] to switch some off)
 # hosts: [paperless.local]        # hosts its scripts may reach
 # writes: approve                 # deny | approve | allow
 ---

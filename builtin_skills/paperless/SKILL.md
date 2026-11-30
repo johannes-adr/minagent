@@ -24,8 +24,8 @@ say it too). Raise `timeout_seconds` (max 300) for jobs over many documents.
   tell the user to add to `.env` and restart the agent:
   `AGENT_SECRET_PAPERLESS=<host> Token <api token>` (the token is under "My Profile" in the
   Paperless web UI; `<host>` without scheme and port). To run without approval prompts for
-  reads they can add the host to `AGENT_JS_ALLOWED_HOSTS`; writing calls (`writes: true`) are
-  approved by the user each time unless they also set `AGENT_JS_ALLOW_WRITES=1`.
+  reads they can add the host to `javascript.allowed_hosts` (settings page); writing calls
+  (`writes: true`) are approved by the user each time unless they also set `javascript.allow_writes`.
 - **URL:** `connect()` reads `work/paperless.json`. If it is missing, ask the user for the
   URL as they open Paperless in the browser and save it with
   `await saveUrl(url)` (also exported; it checks the connection before saving). The saved URL

@@ -1,11 +1,12 @@
-//! Makes the [`Setup`] of an agent from the current configuration and its profile: which
-//! model, system prompt, tools, skills and script settings its conversations get. The web UI
+//! Makes the [`Setup`] of an agent from the current configuration and its profile (every agent
+//! has one, the default agent too): which model, system prompt, tools, skills and script
+//! settings its conversations get. The web UI
 //! asks for one whenever a conversation starts or the configuration or a profile changed; the
 //! terminal UI and the ACP server resolve theirs once at startup.
 
 use crate::agents::{self, DEFAULT, Profile};
 use crate::config::Config;
-use crate::connections::ModelRef;
+use crate::connections::{Kind, ModelRef};
 use crate::harness::{Directory, Setup, Toolset};
 #[cfg(feature = "javascript")]
 use crate::hooks::Writes;
@@ -62,6 +63,29 @@ impl Factory {
         agents::discover(&self.agents)
     }
 
+    /// Address, token and model of the default agent's model, if that is an Ollama one (the
+    /// thinking levels are asked from the daemon).
+    pub fn default_ollama(&self) -> Option<(String, Option<String>, String)> {
+        let config = self.config();
+        let agents = self.agents();
+        let llm = agents.get(DEFAULT)?.llm.as_ref()?;
+        let access = config.connection(&llm.connection).ok().filter(|a| a.kind == Kind::Ollama)?;
+        let url = access.base_url.unwrap_or_else(|| "http://localhost:11434".to_owned());
+        Some((url, access.api_key, llm.model.clone()?))
+    }
+
+    /// What is wrong with the agents' models as they stand, for the settings page.
+    pub fn problems(self: &Arc<Self>) -> Vec<String> {
+        let agents = self.agents();
+        let mut problems = Vec::new();
+        for name in agents.entries().into_iter().map(|(name, _)| name) {
+            if let Err(e) = self.resolve(&name, true) {
+                problems.push(e);
+            }
+        }
+        problems
+    }
+
     /// The agent `name` as it is configured now. The model is made even where its API key
     /// is missing, so that the web UI can start and the key can be entered on the settings
     /// page (the provider then answers with its own error).
@@ -82,8 +106,8 @@ impl Factory {
             None if name == DEFAULT => None,
             None => return Err(unknown(name, &agents)),
         };
-        let llm = profile.and_then(|p| p.llm.clone()).unwrap_or_default();
-        let model = self.model(&config, &llm, check_key)?;
+        let llm = profile.and_then(|p| p.llm.clone());
+        let model = self.model(&config, name, llm.as_ref(), check_key)?;
         let instructions = profile.map(|p| p.instructions.as_str());
         let mut tools = self.tools(&config, profile)?;
         // Without profiles there is nobody to hand a task to.
@@ -98,37 +122,45 @@ impl Factory {
             model,
             preamble: agents::system_prompt(&self.root, instructions, &agents::today()),
             tools,
-            // The configured window belongs to the configured model.
-            window: if llm.is_default() { config.context_window()? } else { None },
-            configured_model: llm.is_default(),
+            // The configured window and the thinking levels belong to the default agent's model.
+            window: if name == DEFAULT { config.context_window()? } else { None },
+            configured_model: name == DEFAULT,
         })
     }
 
-    fn model(&self, config: &Config, llm: &ModelRef, check_key: bool) -> Result<DynModel<Completion>, String> {
+    /// The model of agent `name`. An agent without `llm` has none: that is an error where the
+    /// program needs the model right away, else a model whose requests fail with the provider's
+    /// error, so that the web UI can start and the model can be set up there.
+    fn model(&self, config: &Config, name: &str, llm: Option<&ModelRef>, check_key: bool) -> Result<DynModel<Completion>, String> {
         #[cfg(test)]
         if let Some(model) = &self.model {
             return Ok(model.clone());
         }
-        if check_key {
-            config.model_for(llm)
-        } else {
-            config.model_for_unchecked(llm)
+        match (llm, check_key) {
+            (Some(llm), true) => config.model_for(llm),
+            (Some(llm), false) => config.model_for_unchecked(llm),
+            (None, true) => Err(format!(
+                "the agent {name} has no model: add a connection in settings.json (see settings.example.json) and set `llm: <connection>/<model>` in {}/{name}/{}",
+                agents::DIR,
+                agents::FILE
+            )),
+            (None, false) => Ok(config.unconfigured_model()),
         }
     }
 
-    /// The tools of the agent: those the configuration enables that its profile lists, its
-    /// skills (the profile's list, else all but the configured ones that are switched off) and,
-    /// if the profile limits hosts or writes, its own script settings.
+    /// The tools of the agent (its profile's list, else all), its skills (the profile's list,
+    /// else all but those it switches off) and, if the profile limits hosts or writes, its own
+    /// script settings.
     fn tools(&self, config: &Config, profile: Option<&Profile>) -> Result<Toolset, String> {
-        let names = match (config.tools(), profile.and_then(|p| p.tools.clone())) {
-            (Some(configured), Some(listed)) => Some(listed.into_iter().filter(|t| configured.contains(t)).collect()),
-            (configured, listed) => configured.or(listed),
-        };
-        let skills = match profile.and_then(|p| p.skills.clone()) {
-            Some(listed) => SkillFilter::only(listed),
-            None => SkillFilter::disabled(config.disabled_skills()),
+        let names = profile.and_then(|p| p.tools.clone());
+        let skills = match profile {
+            Some(Profile { skills: Some(listed), .. }) => SkillFilter::only(listed.clone()),
+            Some(Profile { disabled_skills: Some(off), .. }) => SkillFilter::disabled(off.clone()),
+            _ => SkillFilter::disabled(Vec::new()),
         };
         let tools = Toolset::only(names).with_skills(skills);
+        #[cfg(not(feature = "javascript"))]
+        let _ = config;
         #[cfg(feature = "javascript")]
         if let Some(profile) = profile.filter(|p| p.hosts.is_some() || p.writes.is_some()) {
             return Ok(tools.with_js(script_settings(config, profile)?));
@@ -184,7 +216,7 @@ mod tests {
 
     fn factory(dir: &PathBuf) -> Arc<Factory> {
         let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
-        let config = Config::load_from(&dir.join("config.json")).unwrap();
+        let config = Config::load_from(&dir.join("settings.json")).unwrap();
         Factory::for_test(config, model.into(), dir.clone())
     }
 
@@ -227,19 +259,23 @@ mod tests {
     }
 
     #[test]
-    fn the_configuration_limits_the_tools_a_profile_may_list() {
-        let dir = project("limits", &[("haushalt", HAUSHALT)], None);
-        std::fs::write(dir.join("config.json"), r#"{"AGENT_TOOLS": "use_skill, execute"}"#).unwrap();
+    fn the_default_agent_has_a_profile_like_the_others() {
+        let default = "---\nname: default\ndescription: Standard\ntools: [use_skill, execute]\ndisabled_skills: [paperless]\n---\nDEFAULT-RULES";
+        let dir = project("default_profile", &[("default", default), ("haushalt", HAUSHALT)], None);
         let factory = factory(&dir);
-        assert_eq!(factory.setup("haushalt").unwrap().tools.names(), ["use_skill"]); // not `agent`
-        assert_eq!(factory.setup("default").unwrap().tools.names(), ["execute", "use_skill"]);
+        let setup = factory.setup("default").unwrap();
+        assert_eq!(setup.tools.names(), ["execute", "use_skill"]);
+        assert!(setup.preamble.contains("DEFAULT-RULES"));
+        assert!(!setup.tools.skills().allows("paperless") && setup.tools.skills().allows("other"));
+        // Its profile does not limit the tools of another agent.
+        assert_eq!(factory.setup("haushalt").unwrap().tools.names(), ["use_skill", "agent"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A factory that builds its models from the configuration, like the program's own.
     fn real_factory(dir: &PathBuf) -> Arc<Factory> {
         Arc::new(Factory {
-            config: RwLock::new(Arc::new(Config::load_from(&dir.join("config.json")).unwrap())),
+            config: RwLock::new(Arc::new(Config::load_from(&dir.join("settings.json")).unwrap())),
             root: dir.clone(),
             agents: dir.join(agents::DIR),
             model: None,
@@ -247,26 +283,49 @@ mod tests {
     }
 
     #[test]
-    fn a_profile_may_use_another_connection() {
+    fn a_profile_names_its_connection_and_model() {
         let llm = |name: &str, value: &str| format!("---\nname: {name}\ndescription: d\nllm: {value}\n---\n");
-        let dir = project("llm", &[("a", &llm("a", "local/llama3")), ("b", &llm("b", "nope/x")), ("c", &llm("c", "keyless/x"))], None);
+        let dir = project(
+            "llm",
+            &[("default", &llm("default", "openai/gpt-5.5")), ("a", &llm("a", "local/llama3")), ("b", &llm("b", "nope/x")), ("c", &llm("c", "keyless/x")), ("d", "---\nname: d\ndescription: d\n---\n")],
+            None,
+        );
         std::fs::write(
-            dir.join("connections.json"),
-            r#"{"connections": {"local": {"kind": "ollama"}, "keyless": {"kind": "openai"}}}"#,
+            dir.join("settings.json"),
+            r#"{"connections": {"openai": {"kind": "openai", "key": "OPENAI_API_KEY"}, "local": {"kind": "ollama"}, "keyless": {"kind": "gemini", "key": "NOT_SET"}}}"#,
         )
         .unwrap();
+        std::fs::write(dir.join(".env"), "OPENAI_API_KEY=sk-x\n").unwrap();
         let factory = real_factory(&dir);
-        // The window and the thinking levels belong to the configured model only.
+        // The window and the thinking levels belong to the default agent's model only.
         let setup = factory.setup("a").unwrap();
         assert!(!setup.configured_model && setup.window.is_none());
-        assert!(factory.setup("default").unwrap().configured_model);
+        assert!(factory.checked_setup("default").unwrap().configured_model);
         let err = factory.setup("b").err().unwrap();
         assert!(err.contains("unknown connection"), "{err}");
         // A missing key is only an error where the program needs the model right away.
         assert!(factory.setup("c").is_ok());
         let err = factory.checked_setup("c").err().unwrap();
-        assert!(err.contains("keyless") && err.contains("API key"), "{err}");
+        assert!(err.contains("keyless") && err.contains("NOT_SET"), "{err}");
+        // There is no implicit connection: an agent without `llm` has no model.
+        assert!(factory.setup("d").is_ok());
+        let err = factory.checked_setup("d").err().unwrap();
+        assert!(err.contains("has no model") && err.contains("llm: <connection>/<model>"), "{err}");
+        assert!(factory.problems().iter().any(|p| p.contains("keyless")));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_default_agents_ollama_model_is_found_for_the_thinking_levels() {
+        let dir = project("thinking", &[("default", "---\nname: default\ndescription: d\nllm: gpu/qwen3\n---\n")], None);
+        std::fs::write(dir.join("settings.json"), r#"{"connections": {"gpu": {"kind": "ollama", "base_url": "http://gpu:11434"}}}"#).unwrap();
+        let (url, key, model) = real_factory(&dir).default_ollama().unwrap();
+        assert_eq!((url.as_str(), key, model.as_str()), ("http://gpu:11434", None, "qwen3"));
+        let other = project("thinking2", &[("default", "---\nname: default\ndescription: d\nllm: gpu/qwen3\n---\n")], None);
+        std::fs::write(other.join("settings.json"), r#"{"connections": {"gpu": {"kind": "openai"}}}"#).unwrap();
+        assert!(real_factory(&other).default_ollama().is_none());
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(other);
     }
 
     #[cfg(feature = "javascript")]

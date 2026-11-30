@@ -16,12 +16,12 @@
 //! served without it.
 
 use crate::agents::{self, DEFAULT};
-use crate::config::Config;
-use crate::connections::{self, Connections, Edit};
-use crate::devices::{self, Devices};
+use crate::config::{Config, Paths};
+use crate::connections::{Edit, Kind};
+use crate::devices::Devices;
 use crate::voice;
 use crate::factory::Factory;
-use crate::frontend::auth::{self, Auth, LoginError, SetupError};
+use crate::frontend::auth::{Auth, LoginError, SetupError};
 use crate::frontend::files::{Area, FileError};
 use crate::frontend::hook_run::{self, Job, Task};
 use crate::frontend::manager::{Enqueue, Manager};
@@ -49,7 +49,6 @@ use rust_embed::RustEmbed;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io::{self, Read};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
@@ -141,12 +140,12 @@ pub struct Web {
     commands: mpsc::UnboundedSender<Command>,
     store: Store,
     cancel: Notify,
-    /// The settings file the settings page edits.
-    config_path: PathBuf,
+    /// The settings file the settings page edits, `.env` and the data directory.
+    paths: Paths,
     /// Set when skills or agent profiles were edited: the agent is rebuilt before the next
     /// prompt, so that its system prompt lists them.
     setup_dirty: AtomicBool,
-    /// The webhooks (`hooks.json` next to the settings file).
+    /// The webhooks (`hooks.json` in the data directory).
     hooks: Mutex<Hooks>,
     /// Makes the agents' setups, and runs the webhook runs next to the chat.
     factory: Arc<Factory>,
@@ -164,15 +163,15 @@ impl Web {
         factory: Arc<Factory>,
         store: Store,
         thinking: Option<Thinking>,
-        config_path: PathBuf,
     ) -> io::Result<(Arc<Self>, Inbox)> {
+        let paths = factory.config().paths().clone();
         let (commands, inbox) = mpsc::unbounded_channel();
         let max = factory.config().max_parallel().unwrap_or(crate::config::DEFAULT_MAX_PARALLEL);
         let live = broadcast::channel(4096).0;
         let manager = Manager::new(factory.clone(), store.clone(), max);
         let changed = live.clone();
         let talk = Talk::new(
-            Devices::load(devices::path_for(&config_path)).map_err(io::Error::other)?,
+            Devices::load(paths.devices()).map_err(io::Error::other)?,
             factory.clone(),
             store.clone(),
             manager.clone(),
@@ -181,9 +180,18 @@ impl Web {
                 let _ = changed.send(json!({"type": "sessions"}));
             }),
         );
+        // Scripts reach the scheduled jobs and the voice devices through this.
+        #[cfg(feature = "javascript")]
+        {
+            let zone = factory.config().timezone().map_err(io::Error::other)?;
+            let schedules = crate::schedules::Schedules::load(paths.schedules(), zone.clone()).map_err(io::Error::other)?;
+            let host = Arc::new(crate::tools::execute_javascript::Host { schedules, devices: talk.clone() });
+            talk.set_host(host.clone(), zone);
+            crate::tools::execute_javascript::connect(host);
+        }
         let web = Self {
             token: random_token()?,
-            auth: Auth::load(auth::path_for(&config_path))?,
+            auth: Auth::load(paths.auth())?,
             inner: Mutex::new(Inner {
                 thinking,
                 ..Inner::default()
@@ -196,9 +204,9 @@ impl Web {
             factory,
             store,
             cancel: Notify::new(),
-            config_path: config_path.clone(),
+            hooks: Mutex::new(Hooks::load(paths.hooks()).map_err(io::Error::other)?),
+            paths,
             setup_dirty: AtomicBool::new(false),
-            hooks: Mutex::new(Hooks::load(hooks::path_for(&config_path)).map_err(io::Error::other)?),
             latest: update::Latest::default(),
         };
         Ok((Arc::new(web), inbox))
@@ -1156,12 +1164,15 @@ async fn set_skills(State(web): State<Arc<Web>>, Json(body): Json<Value>) -> Sta
 }
 
 fn config_json(web: &Web, config: &Config) -> Value {
+    let mut problems = config.problems();
+    problems.extend(web.factory.problems());
     json!({
-        "path": web.config_path.display().to_string(),
+        "path": web.paths.settings.display().to_string(),
+        "env_path": web.paths.env.display().to_string(),
         "entries": config.entries(),
-        "problems": config.problems(),
+        "problems": problems,
+        "obsolete": config.obsolete(),
         "tools": harness::tool_names(),
-        "skills": skills::discover(std::path::Path::new(skills::DIR)).skills.into_iter().map(|s| s.name).collect::<Vec<_>>(),
         "max_parallel": web.manager.max(),
     })
 }
@@ -1170,17 +1181,23 @@ fn error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({"error": message.into()}))).into_response()
 }
 
+/// The configuration as it is on disk now.
+fn load_config(web: &Web) -> Result<Config, Box<Response>> {
+    Config::load_paths(web.paths.clone()).map_err(|e| Box::new(error(StatusCode::INTERNAL_SERVER_ERROR, e)))
+}
+
 /// Every setting with its value (secrets only as "is set"), and what is wrong with them.
 async fn get_config(State(web): State<Arc<Web>>) -> Response {
-    match Config::load_from(&web.config_path) {
+    match load_config(&web) {
         Ok(config) => Json(config_json(&web, &config)).into_response(),
-        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(response) => *response,
     }
 }
 
-/// `{"LLM_MODEL": "x", "OPENAI_API_KEY": null}` saves those settings to the settings file
-/// (`null` removes one) and applies them to the agent, which takes effect for the next
-/// prompt. Refused while the agent works, and for an invalid configuration.
+/// `{"timezone": "Europe/Berlin", "AGENT_SECRET_GITHUB": null}` saves those settings (`null`
+/// removes one; secrets go to `.env`, the rest to the settings file) and applies them to the
+/// agent, which takes effect for the next prompt. Refused while the agent works, and for an
+/// invalid configuration.
 async fn put_config(State(web): State<Arc<Web>>, Json(body): Json<Value>) -> Response {
     let Some(changes) = body.as_object() else {
         return error(StatusCode::BAD_REQUEST, "expected a JSON object");
@@ -1188,9 +1205,10 @@ async fn put_config(State(web): State<Arc<Web>>, Json(body): Json<Value>) -> Res
     if web.busy.load(Ordering::SeqCst) {
         return error(StatusCode::CONFLICT, "wait for the agent to finish");
     }
-    let config = match Config::save_changes(&web.config_path, changes) {
-        Ok(config) => config,
-        Err(e) => return error(StatusCode::BAD_REQUEST, e),
+    let config = match load_config(&web).map(|config| config.save_changes(changes)) {
+        Ok(Ok(config)) => config,
+        Ok(Err(e)) => return error(StatusCode::BAD_REQUEST, e),
+        Err(response) => return *response,
     };
     let json = config_json(&web, &config);
     match queue(&web, Command::Reload(Box::new(config))) {
@@ -1200,34 +1218,32 @@ async fn put_config(State(web): State<Arc<Web>>, Json(body): Json<Value>) -> Res
 }
 
 /// The named connections as the settings page lists them: never with their keys.
-fn connections_json(connections: &Connections) -> Value {
+fn connections_json(config: &Config) -> Value {
     json!({
-        "connections": connections.to_public(),
-        "kinds": connections::Kind::ALL.map(connections::Kind::name),
+        "connections": config.connections_public(),
+        "kinds": Kind::ALL.map(Kind::name),
     })
 }
 
 async fn connections_list(State(web): State<Arc<Web>>) -> Response {
-    match Connections::load(&connections::path_for(&web.config_path)) {
-        Ok(connections) => Json(connections_json(&connections)).into_response(),
-        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    match load_config(&web) {
+        Ok(config) => Json(connections_json(&config)).into_response(),
+        Err(response) => *response,
     }
 }
 
 /// Applies the connections just saved: the agent is rebuilt for the next message.
-fn connections_changed(web: &Web, connections: &Connections) -> Response {
-    let config = match Config::load_from(&web.config_path) {
-        Ok(config) => config,
-        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e),
-    };
+fn connections_changed(web: &Web, config: Config) -> Response {
+    let json = connections_json(&config);
     match queue(web, Command::Reload(Box::new(config))) {
-        StatusCode::ACCEPTED => Json(connections_json(connections)).into_response(),
+        StatusCode::ACCEPTED => Json(json).into_response(),
         other => error(other, "saved, but the agent was busy: restart it to apply"),
     }
 }
 
-/// `{"create": true, "name", "kind", "base_url", "api_key"}` adds a connection, without `create`
-/// it changes one. A missing `api_key` keeps the stored one, an empty one removes it.
+/// `{"create": true, "name", "kind", "base_url", "key_var", "api_key"}` adds a connection, without
+/// `create` it changes one. The key goes into `.env` under `key_var` (else the kind's usual
+/// variable); a missing `api_key` keeps the stored one, an empty one removes it.
 async fn connections_save(State(web): State<Arc<Web>>, Json(body): Json<Value>) -> Response {
     let edit = match Edit::parse(&body) {
         Ok(edit) => edit,
@@ -1236,20 +1252,19 @@ async fn connections_save(State(web): State<Arc<Web>>, Json(body): Json<Value>) 
     if web.busy.load(Ordering::SeqCst) {
         return error(StatusCode::CONFLICT, "wait for the agent to finish");
     }
-    let path = connections::path_for(&web.config_path);
-    let mut connections = match Connections::load(&path) {
-        Ok(connections) => connections,
-        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    let config = match load_config(&web) {
+        Ok(config) => config,
+        Err(response) => return *response,
     };
     let create = body["create"] == true;
-    match (create, connections.get(&edit.name).is_some()) {
+    match (create, config.connections().get(&edit.name).is_some()) {
         (true, true) => return error(StatusCode::CONFLICT, "a connection with this name exists"),
         (false, false) => return error(StatusCode::NOT_FOUND, "no such connection"),
         _ => {}
     }
-    match connections.upsert(&path, edit, create) {
-        Ok(()) => connections_changed(&web, &connections),
-        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    match config.save_connection(edit, create) {
+        Ok(config) => connections_changed(&web, config),
+        Err(e) => error(StatusCode::BAD_REQUEST, e),
     }
 }
 
@@ -1260,16 +1275,18 @@ async fn connections_delete(State(web): State<Arc<Web>>, Json(body): Json<Value>
         return error(StatusCode::CONFLICT, "wait for the agent to finish");
     }
     let agents = web.factory.agents();
-    if let Some(user) = agents.profiles.iter().find(|p| p.llm.as_ref().is_some_and(|l| l.connection == name)) {
+    let uses = |reference: Option<&str>| reference.is_some_and(|r| r.split('/').next() == Some(name));
+    if let Some(user) = agents.profiles.iter().find(|p| {
+        uses(p.llm.as_ref().map(|l| l.connection.as_str())) || uses(p.live.as_deref())
+    }) {
         return error(StatusCode::CONFLICT, format!("the agent {} uses this connection", user.name));
     }
-    let path = connections::path_for(&web.config_path);
-    let mut connections = match Connections::load(&path) {
-        Ok(connections) => connections,
-        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    let config = match load_config(&web) {
+        Ok(config) => config,
+        Err(response) => return *response,
     };
-    match connections.remove(&path, name) {
-        Ok(()) => connections_changed(&web, &connections),
+    match config.remove_connection(name) {
+        Ok(config) => connections_changed(&web, config),
         Err(e) => error(StatusCode::NOT_FOUND, e),
     }
 }
@@ -1587,11 +1604,11 @@ async fn reload(web: &Arc<Web>, session: &mut Session, config: Config) {
         crate::tools::execute_javascript::configure(settings);
     }
     // The levels belong to the model, so the choice of the old one is dropped.
-    let thinking = match config.ollama() {
+    web.factory.set_config(config);
+    let thinking = match web.factory.default_ollama() {
         Some((url, key, model)) => Thinking::discover(&url, key.as_deref(), &model).await,
         None => None,
     };
-    web.factory.set_config(config);
     refresh(web, session);
     let mut inner = web.inner.lock().unwrap();
     inner.thinking = thinking;
@@ -1657,8 +1674,10 @@ pub async fn run(web: Arc<Web>, inbox: Inbox, session: Session, addr: &str) -> i
     }
 }
 
-/// Starts the tasks that run the chat's commands and the webhook runs.
+/// Starts the tasks that run the chat's commands, the webhook runs and the scheduled jobs.
 fn spawn_tasks(web: &Arc<Web>, inbox: Inbox, session: Session) {
+    #[cfg(feature = "javascript")]
+    tokio::spawn(crate::tools::execute_javascript::run_schedules());
     tokio::spawn(worker(web.clone(), session, inbox));
     let changed = web.clone();
     tokio::spawn(web.manager.clone().dispatch(Arc::new(move || changed.sessions_changed())));
@@ -1686,7 +1705,7 @@ mod tests {
     }
 
     /// A directory for one test: its settings, connections, hooks and agent profiles.
-    fn test_dir() -> PathBuf {
+    fn test_dir() -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("agent_web_dir_{}_{}", std::process::id(), temp_store_n()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1701,13 +1720,13 @@ mod tests {
     }
 
     fn factory_in(dir: &std::path::Path, model: MockCompletionModel) -> Arc<Factory> {
-        let config = Config::load_from(&dir.join("config.json")).unwrap();
+        let config = Config::load_from(&dir.join("settings.json")).unwrap();
         Factory::for_test(config, model.into(), dir.to_path_buf())
     }
 
     /// A web frontend whose agents all use `model`, with files in `dir`; nothing runs yet.
     fn new_web(dir: &std::path::Path, model: MockCompletionModel) -> (Arc<Web>, Inbox) {
-        Web::new(factory_in(dir, model), temp_store(), None, dir.join("config.json")).unwrap()
+        Web::new(factory_in(dir, model), temp_store(), None).unwrap()
     }
 
     /// A frontend nobody serves, for tests of its state.
@@ -1907,7 +1926,7 @@ mod tests {
     }
 
     /// A server whose settings file is `path` (in a directory that exists).
-    async fn start_with_config(path: PathBuf) -> (Arc<Web>, SocketAddr) {
+    async fn start_with_config(path: std::path::PathBuf) -> (Arc<Web>, SocketAddr) {
         let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
         serve(new_web(path.parent().unwrap(), model)).await
     }
@@ -1917,7 +1936,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("agent_web_auth_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let (_web, addr) = start_with_config(dir.join("config.json")).await;
+        let (_web, addr) = start_with_config(dir.join("settings.json")).await;
 
         let status = request(addr, "GET /api/auth", None, "").await;
         assert!(status.contains(r#""configured":false"#) && status.contains(r#""authenticated":false"#), "{status}");
@@ -1951,25 +1970,35 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("agent_web_cfg_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.json");
+        let path = dir.join("settings.json");
         let (web, addr) = start_with_config(path.clone()).await;
         let token = Some(web.token.as_str());
 
         let denied = request(addr, "GET /api/config", None, "").await;
         assert!(denied.starts_with("HTTP/1.1 401"), "{denied}");
         let listed = request(addr, "GET /api/config", token, "").await;
-        assert!(listed.starts_with("HTTP/1.1 200") && listed.contains("LLM_BACKEND"), "{listed}");
+        assert!(listed.starts_with("HTTP/1.1 200") && listed.contains("talk.idle_minutes"), "{listed}");
+        assert!(!listed.contains("LLM_BACKEND"), "{listed}");
 
-        let body = r#"{"LLM_BACKEND":"anthropic","ANTHROPIC_API_KEY":"sk-ant-secret","LLM_MODEL":"m"}"#;
+        let body = r#"{"timezone":"Europe/Berlin","max_parallel":"3"}"#;
         let saved = request(addr, "PUT /api/config", token, body).await;
         assert!(saved.starts_with("HTTP/1.1 200"), "{saved}");
-        assert!(!saved.contains("sk-ant-secret"), "{saved}");
         let file = std::fs::read_to_string(&path).unwrap();
-        assert!(file.contains("sk-ant-secret") && file.contains("anthropic"), "{file}");
+        assert!(file.contains("Europe/Berlin"), "{file}");
+        // A secret goes to .env only, and is never sent back.
+        #[cfg(feature = "javascript")]
+        {
+            let saved = request(addr, "PUT /api/config", token, r#"{"AGENT_SECRET_GITHUB":"api.github.com Bearer ghp-secret"}"#).await;
+            assert!(saved.starts_with("HTTP/1.1 200") && !saved.contains("ghp-secret") && saved.contains("api.github.com"), "{saved}");
+            assert!(!std::fs::read_to_string(&path).unwrap().contains("ghp-secret"));
+            assert!(std::fs::read_to_string(dir.join(".env")).unwrap().contains("ghp-secret"));
+        }
 
-        let bad = request(addr, "PUT /api/config", token, r#"{"LLM_BACKEND":"gemini"}"#).await;
-        assert!(bad.starts_with("HTTP/1.1 400") && bad.contains("gemini"), "{bad}");
-        assert!(!std::fs::read_to_string(&path).unwrap().contains("gemini"));
+        let bad = request(addr, "PUT /api/config", token, r#"{"max_parallel":"many"}"#).await;
+        assert!(bad.starts_with("HTTP/1.1 400") && bad.contains("max_parallel"), "{bad}");
+        let old = request(addr, "PUT /api/config", token, r#"{"LLM_BACKEND":"ollama"}"#).await;
+        assert!(old.starts_with("HTTP/1.1 400"), "{old}");
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("many"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2408,7 +2437,7 @@ mod tests {
         };
         let dir = test_dir();
         let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
-        let (web, _inbox) = Web::new(factory_in(&dir, model), temp_store(), Some(thinking), dir.join("config.json")).unwrap();
+        let (web, _inbox) = Web::new(factory_in(&dir, model), temp_store(), Some(thinking)).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(axum::serve(listener, router(web.clone())).into_future());
@@ -2871,24 +2900,27 @@ mod tests {
 
         assert!(request(addr, "GET /api/connections", None, "").await.starts_with("HTTP/1.1 401"));
         let empty = request(addr, "GET /api/connections", token, "").await;
-        assert!(empty.contains(r#""connections":[]"#) && empty.contains(r#""kinds":["openai","anthropic","ollama"]"#), "{empty}");
+        assert!(empty.contains(r#""connections":[]"#) && empty.contains(r#""kinds":["openai","anthropic","ollama","gemini"]"#), "{empty}");
         for bad in [
-            r#"{"create":true,"name":"default","kind":"openai"}"#,
-            r#"{"create":true,"name":"x","kind":"gemini"}"#,
+            r#"{"create":true,"name":"x","kind":"mistral"}"#,
             r#"{"create":true,"name":"x","kind":"openai","base_url":"nope"}"#,
+            r#"{"create":true,"name":"x","kind":"gemini","base_url":"https://x.test"}"#,
+            r#"{"create":true,"name":"x","kind":"openai","key_var":"lower"}"#,
         ] {
             assert!(save(bad).await.starts_with("HTTP/1.1 400"), "{bad}");
         }
         let created = save(r#"{"create":true,"name":"openai","kind":"openai","api_key":"sk-secret"}"#).await;
         assert!(created.starts_with("HTTP/1.1 200") && !created.contains("sk-secret"), "{created}");
-        assert!(created.contains(r#""key_set":true"#), "{created}");
+        assert!(created.contains(r#""key_set":true"#) && created.contains(r#""key_var":"OPENAI_API_KEY""#), "{created}");
         wait_idle().await;
-        let file = std::fs::read_to_string(dir.join("connections.json")).unwrap();
-        assert!(file.contains("sk-secret"), "{file}");
+        // The key is in `.env` (private), the settings file only names its variable.
+        let file = std::fs::read_to_string(dir.join("settings.json")).unwrap();
+        assert!(!file.contains("sk-secret") && file.contains("OPENAI_API_KEY"), "{file}");
+        assert!(std::fs::read_to_string(dir.join(".env")).unwrap().contains("sk-secret"));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(dir.join("connections.json")).unwrap().permissions().mode() & 0o077, 0);
+            assert_eq!(std::fs::metadata(dir.join(".env")).unwrap().permissions().mode() & 0o077, 0);
         }
         let listed = request(addr, "GET /api/connections", token, "").await;
         assert!(listed.contains(r#""name":"openai""#) && !listed.contains("sk-secret"), "{listed}");
@@ -2899,8 +2931,9 @@ mod tests {
         assert!(save(r#"{"name":"nope","kind":"openai"}"#).await.starts_with("HTTP/1.1 404"));
         assert!(save(r#"{"name":"openai","kind":"openai","base_url":"https://x.test/v1"}"#).await.starts_with("HTTP/1.1 200"));
         wait_idle().await;
-        let file = std::fs::read_to_string(dir.join("connections.json")).unwrap();
-        assert!(file.contains("sk-secret") && file.contains("https://x.test/v1"), "{file}");
+        let file = std::fs::read_to_string(dir.join("settings.json")).unwrap();
+        assert!(file.contains("https://x.test/v1"), "{file}");
+        assert_eq!(web.factory.config().connection("openai").unwrap().api_key.as_deref(), Some("sk-secret"));
 
         // A connection an agent uses can't be deleted; others can.
         assert!(save(r#"{"create":true,"name":"local","kind":"ollama"}"#).await.starts_with("HTTP/1.1 200"));
@@ -2910,6 +2943,7 @@ mod tests {
         let gone = request(addr, "POST /api/connections/delete", token, r#"{"name":"openai"}"#).await;
         assert!(gone.starts_with("HTTP/1.1 200"), "{gone}");
         wait_idle().await;
+        assert!(!std::fs::read_to_string(dir.join(".env")).unwrap().contains("sk-secret"));
         assert!(request(addr, "POST /api/connections/delete", token, r#"{"name":"openai"}"#).await.starts_with("HTTP/1.1 404"));
         assert!(web.factory.config().connection("openai").is_err());
     }
@@ -2972,7 +3006,7 @@ mod tests {
         assert_eq!(listed["devices"][0]["name"], "kitchen");
         assert_eq!(listed["devices"][0]["connected"], false);
         assert_eq!(listed["agents"], json!(["default"]));
-        let file = std::fs::read_to_string(web.config_path.with_file_name("devices.json")).unwrap();
+        let file = std::fs::read_to_string(web.paths.devices()).unwrap();
         assert!(!file.contains(&token) && file.contains(&crate::hooks::hash(&token)));
         // Names are checked, taken names and unknown agents are refused.
         for (body, status) in [

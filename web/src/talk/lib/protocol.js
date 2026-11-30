@@ -8,6 +8,7 @@ export const end = () => ({ type: "end" });
 export const cancel = () => ({ type: "cancel" });
 export const answer = (id, text) => ({ type: "answer", id, text });
 export const approve = (id, allow) => ({ type: "approve", id, allow: !!allow });
+export const widgetEvent = (id, action) => ({ type: "widget_event", id, action });
 
 /** The WebSocket address on the host the page came from. */
 export function socketUrl(location) {

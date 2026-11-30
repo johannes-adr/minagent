@@ -5,6 +5,7 @@
 //! blocks until the response is complete. So when the job queue is empty, the script is
 //! either done or waits for a promise that can never settle.
 
+use super::host::{CHECK_TIMEOUT, Local};
 use super::modules::{SkillLoader, SkillResolver, skills_root};
 use crate::tools::skills::SkillFilter;
 use super::{Settings, fetch::Fetch, fs};
@@ -14,6 +15,7 @@ use rquickjs::{
 };
 use std::cell::RefCell;
 use std::rc::Rc;
+use rig_core::serde_json::Value;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
@@ -22,7 +24,7 @@ use tokio::runtime::Handle;
 const MEMORY_LIMIT: usize = 256 * 1024 * 1024;
 /// Console output kept per stream; the rest is dropped.
 const CAPTURE_LIMIT: usize = 1024 * 1024;
-/// Defines `console`, `fetch` and `fs` on top of the native functions.
+/// Defines `console`, `fetch`, `fs`, `schedule` and `device` on top of the native functions.
 const PRELUDE: &str = include_str!("prelude.js");
 
 /// What a run produced, ready for `format_output`.
@@ -54,30 +56,31 @@ impl Output {
     }
 }
 
-/// Runs `code` as an ES module (so top-level `await` works) in a fresh runtime. `hosts`
-/// are the hostnames `fetch` may contact, and `writes` whether it may change data there. Blocks until the script is done or `timeout`
-/// has passed; call it from a blocking thread inside a tokio runtime (`handle`).
+/// Runs `code` as an ES module (so top-level `await` works) in a fresh runtime. `local` says
+/// what the script may do: the hostnames `fetch` may contact (`local.rights.hosts`), whether
+/// it may change data there (`local.rights.writes`), and what `schedule` and `device` reach.
+/// Blocks until the script is done or `timeout` has passed; call it from a blocking thread
+/// inside a tokio runtime (`handle`).
 pub(super) fn run(
     code: &str,
-    hosts: Vec<String>,
-    writes: bool,
     timeout: Duration,
     settings: Arc<Settings>,
     skills: SkillFilter,
     handle: Handle,
+    local: Local,
 ) -> Outcome {
     let deadline = Instant::now() + timeout;
     let output = Rc::new(RefCell::new(Output::default()));
     let sent = Rc::new(RefCell::new(Vec::new()));
     let fetch = Fetch {
-        hosts,
-        writes,
+        hosts: local.rights.hosts.clone(),
+        writes: local.rights.writes,
         settings,
         deadline,
         handle,
         sent: sent.clone(),
     };
-    let result = super::modules::with_filter(skills, || evaluate(code, deadline, fetch, &output));
+    let result = super::modules::with_filter(skills, || evaluate(code, deadline, fetch, local, &output));
     let mut output = output.take();
     let exit = match result {
         Ok(()) => "ok".to_owned(),
@@ -103,6 +106,7 @@ fn evaluate(
     code: &str,
     deadline: Instant,
     fetch: Fetch,
+    local: Local,
     output: &Rc<RefCell<Output>>,
 ) -> std::result::Result<(), String> {
     let runtime = Runtime::new().map_err(|e| e.to_string())?;
@@ -116,7 +120,7 @@ fn evaluate(
     runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
     let context = Context::full(&runtime).map_err(|e| e.to_string())?;
     context.with(|ctx| {
-        install(&ctx, fetch, output).catch(&ctx).map_err(describe)?;
+        install(&ctx, fetch, local, output).catch(&ctx).map_err(describe)?;
         let promise = Module::evaluate(ctx.clone(), "script", code)
             .catch(&ctx)
             .map_err(describe)?;
@@ -152,10 +156,50 @@ fn throw<'js>(ctx: &Ctx<'js>, message: String) -> Error {
     Exception::throw_message(ctx, &message)
 }
 
+/// Whether the module `module` can be imported and exports functions called `functions`:
+/// the error says what is wrong. The module's top level runs, in a runtime of its own that
+/// can neither fetch nor reach `schedule` or `device`.
+pub(super) fn check_exports(module: &str, functions: &[&str]) -> std::result::Result<(), String> {
+    let code = format!(
+        "import * as m from {module};\nfor (const name of {functions}) {{\n  \
+         if (typeof m[name] !== \"function\") throw new Error({module} + \" does not export a function \" + name);\n}}\n",
+        module = Value::String(module.to_owned()),
+        functions = Value::from(functions),
+    );
+    let deadline = Instant::now() + CHECK_TIMEOUT;
+    let fetch = Fetch {
+        hosts: Vec::new(),
+        writes: false,
+        settings: Arc::new(Settings::default()),
+        deadline,
+        handle: Handle::current(),
+        sent: Rc::default(),
+    };
+    evaluate(&code, deadline, fetch, Local::default(), &Rc::default()).map_err(|message| {
+        // Name and message, without the stack.
+        let message = message.lines().next().unwrap_or_default();
+        message.strip_prefix("Error: ").unwrap_or(message).to_owned()
+    })
+}
+
 /// Installs the globals: the native host functions go into `prelude.js`, which builds
-/// `console`, `fetch` and `fs` from them.
-fn install<'js>(ctx: &Ctx<'js>, fetch: Fetch, output: &Rc<RefCell<Output>>) -> Result<()> {
+/// `console`, `fetch`, `fs`, `schedule` and `device` from them.
+fn install<'js>(ctx: &Ctx<'js>, fetch: Fetch, local: Local, output: &Rc<RefCell<Output>>) -> Result<()> {
     let native = Object::new(ctx.clone())?;
+    let local = Rc::new(local);
+    let schedule = local.clone();
+    native.set(
+        "schedule",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, op: String, options: String| -> Result<String> {
+            schedule.schedule(&op, &options).map_err(|e| throw(&ctx, e))
+        }),
+    )?;
+    native.set(
+        "device",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, op: String, options: String| -> Result<String> {
+            local.device_op(&op, &options).map_err(|e| throw(&ctx, e))
+        }),
+    )?;
     let output = output.clone();
     native.set(
         "log",

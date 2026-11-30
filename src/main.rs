@@ -2,15 +2,20 @@ mod agents;
 mod config;
 mod connections;
 mod devices;
+mod envfile;
 mod factory;
 mod frontend;
 mod harness;
 mod hooks;
+mod migrate;
+#[cfg(feature = "javascript")]
+mod schedules;
 mod sessions;
 mod thinking;
 mod tools;
 mod update;
 mod voice;
+mod widgets;
 
 use factory::Factory;
 use frontend::{acp, tui, web};
@@ -18,6 +23,15 @@ use harness::Session;
 use std::path::Path;
 use std::sync::Arc;
 use tools::skills;
+
+const EXAMPLE_ENV: &str = ".env.example";
+const EXAMPLE_SETTINGS: &str = "settings.example.json";
+
+/// Writes the generated example files into the working directory.
+fn write_examples() -> std::io::Result<()> {
+    std::fs::write(EXAMPLE_ENV, config::env_example())?;
+    std::fs::write(EXAMPLE_SETTINGS, config::settings_example())
+}
 
 /// Takes `--agent <name>` out of `args`: the agent the first conversation talks to.
 fn take_agent(args: &mut Vec<String>) -> Result<Option<String>, String> {
@@ -42,12 +56,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("agent {}", update::VERSION);
         return Ok(());
     }
-    // `--env-example` (re)generates `.env.example` from the config.
+    // `--env-example` (re)generates `.env.example` and `settings.example.json` from the config.
     if let [_, flag] = args.as_slice()
         && flag == "--env-example"
     {
-        std::fs::write(".env.example", config::env_example())?;
-        println!("wrote .env.example");
+        write_examples()?;
+        println!("wrote {EXAMPLE_ENV} and {EXAMPLE_SETTINGS}");
         return Ok(());
     }
     // `--agent <name>` picks the agent of the terminal UI or the ACP server (and the web UI's first chat).
@@ -61,11 +75,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => None,
     };
 
-    let config = config::Config::load()?;
-    // In ACP mode stdout belongs to the protocol.
+    let paths = config::Paths::from_env();
+    // In ACP mode stdout belongs to the protocol, so the notes go to stderr.
+    match migrate::run(&paths, Path::new(agents::DIR)) {
+        Ok(summary) => summary.iter().for_each(|line| eprintln!("migration: {line}")),
+        Err(err) => {
+            eprintln!("migration: {err}");
+            return Err(err.into());
+        }
+    }
+    let config = config::Config::load_paths(paths)?;
     if let Err(err) = config.validate() {
         eprintln!("{err}");
         return Err(err.into());
+    }
+    let obsolete = config.obsolete();
+    if !obsolete.is_empty() {
+        eprintln!("config: ignoring {}; connections are in settings.json and the model and tools in agents/default/AGENT.md", obsolete.join(", "));
+    }
+    // Every agent has a profile, the default one too.
+    let default_profile = agents::DefaultProfile { llm: config.suggested_llm(), ..Default::default() };
+    if agents::ensure_default(Path::new(agents::DIR), &default_profile)? {
+        eprintln!("created {}/{}/{}", agents::DIR, agents::DEFAULT, agents::FILE);
     }
     #[cfg(feature = "javascript")]
     tools::execute_javascript::configure(config.javascript()?);
@@ -92,11 +123,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             factory.setup(&agent)?
         }
         Err(err) => {
-            // First start without config: create `.env.example` so the user knows what to configure.
+            // First start without config: create the examples so the user knows what to configure.
             let mut note = err.clone();
-            if !Path::new(".env.example").exists() {
-                std::fs::write(".env.example", config::env_example())?;
-                note += "\ncreated .env.example; copy it to .env, fill it in and start again (or start with --web and use its settings page)";
+            if !Path::new(EXAMPLE_ENV).exists() && !Path::new(EXAMPLE_SETTINGS).exists() {
+                write_examples()?;
+                note += &format!("\ncreated {EXAMPLE_ENV} and {EXAMPLE_SETTINGS}; copy them to .env and settings.json, fill them in and start again (or start with --web and use its settings page)");
             }
             if acp {
                 eprintln!("{note}");
@@ -111,7 +142,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         acp::serve(|frontend| Session::from_setup(setup.clone(), frontend)).await?;
     } else if let Some(addr) = web_addr {
         // The slider offers the levels Ollama lists for the model; other backends tell none.
-        let thinking = match config.ollama() {
+        let thinking = match factory.default_ollama() {
             Some((url, key, model)) => {
                 thinking::Thinking::discover(&url, key.as_deref(), &model).await
             }
@@ -119,9 +150,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         let (frontend, inbox) = web::Web::new(
             factory.clone(),
-            sessions::Store::new(sessions::DIR),
+            sessions::Store::new(config.paths().sessions()),
             thinking,
-            config::config_path(),
         )?;
         frontend.use_agent(&agent, &setup);
         let session = Session::from_setup(setup, frontend.clone());

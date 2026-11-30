@@ -1,20 +1,15 @@
 //! Voice devices: a Raspberry Pi with a screen, say, that talks to one agent through
 //! `/api/talk`. Each has a name, the agent it talks to and a token; like a hook's, the token
-//! is shown once and stored only as a hash (`devices.json` next to the settings file). A
+//! is shown once and stored only as a hash (`devices.json` in the data directory). A
 //! device token opens `/api/talk` and nothing else.
 
 use crate::config::write_private;
 use crate::hooks::{hash, token_matches, valid_name};
 use rig_core::serde_json::{self, Value, json};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const FILE: &str = "devices.json";
-
-/// The devices file next to the settings file.
-pub fn path_for(config: &Path) -> PathBuf {
-    config.with_file_name(FILE)
-}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Device {
@@ -206,8 +201,10 @@ mod tests {
 
     #[test]
     fn a_failed_write_leaves_the_devices_as_they_were() {
-        // The file's directory does not exist, so nothing can be written.
-        let mut devices = Devices::load(std::env::temp_dir().join("agent_no_such_dir_x/devices.json")).unwrap();
+        // A directory is where the file should be, so nothing can be written.
+        let path = temp("blocked");
+        let mut devices = Devices::load(path.clone()).unwrap();
+        std::fs::create_dir(&path).unwrap();
         assert!(devices.create("kitchen", "default", "t").is_err());
         assert!(devices.list().is_empty());
     }

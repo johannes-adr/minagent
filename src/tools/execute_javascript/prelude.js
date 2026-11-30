@@ -1,5 +1,6 @@
 // Evaluated once per run; returns a function that receives the native host functions
-// and installs the script-facing globals (`console`, `fetch`, `fs`, `runScript`). The
+// and installs the script-facing globals (`console`, `fetch`, `fs`, `runScript`, `schedule`,
+// `device`). The
 // natives are not reachable from the script afterwards.
 (function (native) {
   const show = (value) => {
@@ -26,6 +27,21 @@
   // `args`, may `await` and `return` a value. The script cannot start processes itself.
   const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
   globalThis.runScript = (path, args = []) => new AsyncFunction("args", fs.readText(path))(args);
+
+  // Calls of a skill function later, and output on a voice device. The options are checked
+  // in Rust; what a call may do later is decided by the call that schedules it, not here.
+  const json = (call, op, options) => JSON.parse(call(op, JSON.stringify(options ?? {})));
+  globalThis.schedule = {
+    call: (options) => json(native.schedule, "call", options),
+    list: (options) => json(native.schedule, "list", options),
+    cancel: (id) => json(native.schedule, "cancel", { id: String(id) }),
+  };
+  globalThis.device = {
+    say: (text, options) => void json(native.device, "say", { ...options, text: String(text) }),
+    show: (options) => void json(native.device, "show", options),
+    hide: (id, options) => json(native.device, "hide", { ...options, id: String(id) }),
+    list: (options) => json(native.device, "list", options),
+  };
 
   // `form` values: string, number, boolean, { file, filename?, type? } (a file in `work`)
   // or an array of those. `saveTo` writes a successful response body to a file in `work`.

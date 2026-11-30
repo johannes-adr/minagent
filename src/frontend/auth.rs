@@ -1,5 +1,5 @@
 //! The web UI's login: one user, one password. Only an Argon2id hash of the password is
-//! stored, in `auth.json` next to the settings file (mode 0600, git-ignored). While there is
+//! stored, in `auth.json` in the data directory (mode 0600, git-ignored). While there is
 //! no password the page offers to create one.
 //!
 //! A successful login yields a random session token, kept in memory (a restart logs everybody
@@ -10,7 +10,7 @@ use argon2::Argon2;
 use rig_core::serde_json::{self, json};
 use std::collections::HashSet;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -20,11 +20,6 @@ pub const FILE: &str = "auth.json";
 const FAILURE_DELAY: Duration = Duration::from_secs(1);
 /// So many attempts may be in progress or waiting; further ones are refused at once.
 const MAX_ATTEMPTS: usize = 5;
-
-/// The auth file next to the settings file.
-pub fn path_for(config: &Path) -> PathBuf {
-    config.with_file_name(FILE)
-}
 
 pub enum SetupError {
     /// There is a password already.
@@ -149,6 +144,9 @@ impl Auth {
     fn write(&self, hash: &str) -> io::Result<()> {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)

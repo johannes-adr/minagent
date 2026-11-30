@@ -153,7 +153,7 @@ mod tests {
     fn manager(max: usize) -> Arc<Manager> {
         let dir = std::env::temp_dir().join(format!("agent_manager_{}_{max}", std::process::id()));
         let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
-        let config = Config::load_from(&dir.join("config.json")).unwrap();
+        let config = Config::load_from(&dir.join("settings.json")).unwrap();
         Manager::new(Factory::for_test(config, model.into(), dir.clone()), Store::new(dir), max)
     }
 

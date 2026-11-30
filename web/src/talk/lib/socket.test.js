@@ -105,6 +105,21 @@ describe("TalkSocket", () => {
     expect(FakeSocket.all.length).toBe(1);
   });
 
+  it("does not connect again when another page took the device over, until retry", () => {
+    const { socket, log } = make();
+    socket.connect();
+    const ws = FakeSocket.all[0];
+    ws.open();
+    ws.receive({ type: "ready" });
+    ws.receive({ type: "error", code: "replaced", text: "this device was opened somewhere else" });
+    ws.drop();
+    expect(log.status.at(-1)).toEqual(["offline", "this device was opened somewhere else"]);
+    vi.advanceTimersByTime(60000);
+    expect(FakeSocket.all.length).toBe(1);
+    socket.retry();
+    expect(FakeSocket.all.length).toBe(2);
+  });
+
   it("keeps retrying after other errors before ready and shows them", () => {
     const { socket, log } = make();
     socket.connect();

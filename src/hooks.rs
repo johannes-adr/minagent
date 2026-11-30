@@ -5,8 +5,8 @@
 //! everything that would ask the user is declined unless the hook allows it (a write waits for
 //! the user's decision instead, see `frontend::hook_run`): only the listed
 //! tools exist, JavaScript may reach only the listed hosts, and `execute` (a shell) is only
-//! available inside an isolated container. Hooks live in `hooks.json` next to the settings
-//! file; see `frontend::hook_run` for how runs are queued and executed.
+//! available inside an isolated container. Hooks live in `hooks.json` in the data
+//! directory; see `frontend::hook_run` for how runs are queued and executed.
 
 use crate::agents::Profile;
 use crate::config::write_private;
@@ -14,7 +14,7 @@ use crate::harness::{self, Toolset};
 use crate::tools::skills::SkillFilter;
 use rig_core::serde_json::{self, Value, json};
 use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub const FILE: &str = "hooks.json";
 /// Waiting runs; more are refused so that a service in an error loop can't flood the agent.
@@ -59,11 +59,6 @@ fn secret_host(name: &str) -> Option<String> {
 #[cfg(not(feature = "javascript"))]
 fn secret_host(_: &str) -> Option<String> {
     None
-}
-
-/// The hooks file next to the settings file.
-pub fn path_for(config: &Path) -> PathBuf {
-    config.with_file_name(FILE)
 }
 
 /// What happens when a run calls `execute_javascript` with `writes: true`.

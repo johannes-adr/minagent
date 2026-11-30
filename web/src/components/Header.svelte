@@ -34,7 +34,7 @@
   const contextTitle = $derived(
     !context ? "" : context.window
       ? `${context.tokens.toLocaleString()} of ${context.window.toLocaleString()} tokens of the context window in use`
-      : `${context.tokens.toLocaleString()} tokens in the context (window size unknown: set AGENT_CONTEXT_WINDOW)`,
+      : `${context.tokens.toLocaleString()} tokens in the context (window size unknown: set context_window in the settings)`,
   );
 
   async function release(e) {

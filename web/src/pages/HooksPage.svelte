@@ -194,7 +194,7 @@
         <label class="col">
           <span>Hosts scripts may reach (one per line)</span>
           <textarea bind:value={form.hosts} rows="3" spellcheck="false" placeholder="api.github.com"></textarea>
-          <small>Replaces <code>AGENT_JS_ALLOWED_HOSTS</code> for runs of this hook. Everything else is declined.</small>
+          <small>Replaces <code>javascript.allowed_hosts</code> for runs of this hook. Everything else is declined.</small>
         </label>
         <label class="col">
           <span>Writes (scripts that change data: POST, PUT, PATCH, DELETE)</span>

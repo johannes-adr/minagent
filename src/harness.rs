@@ -126,6 +126,8 @@ pub struct Toolset {
     js: Option<Arc<crate::tools::execute_javascript::Settings>>,
     /// The agent profiles subagents can be started as.
     agents: Option<Arc<Directory>>,
+    /// The voice device the conversation belongs to, for scripts' `schedule` and `device`.
+    device: Option<String>,
 }
 
 // Not derived: the JavaScript settings hold secrets.
@@ -179,6 +181,12 @@ impl Toolset {
         self.agents.as_ref()
     }
 
+    /// Makes the conversation one of the voice device `name`.
+    pub fn with_device(mut self, name: &str) -> Self {
+        self.device = Some(name.to_owned());
+        self
+    }
+
     /// Runs `execute_javascript` under `settings` and refuses hosts they don't allow.
     #[cfg(feature = "javascript")]
     pub fn with_js(mut self, settings: crate::tools::execute_javascript::Settings) -> Self {
@@ -222,6 +230,7 @@ impl Toolset {
             #[cfg(feature = "javascript")]
             js,
             agents: None,
+            device: caller.device.clone(),
         }
     }
 }
@@ -338,7 +347,7 @@ fn tools(
     .add(Execute)
     .add(UseSkill::new(enabled.skills.clone()));
     #[cfg(feature = "javascript")]
-    let tools = tools.add(ExecuteJavascript::new(enabled.js.clone(), enabled.skills.clone()));
+    let tools = tools.add(ExecuteJavascript::new(enabled.js.clone(), enabled.skills.clone(), enabled.device.clone()));
     #[cfg(feature = "image")]
     let tools = tools.add(ViewImage);
     tools
@@ -804,6 +813,14 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    /// A subagent works for the same voice device as the agent that started it.
+    #[test]
+    fn a_subagents_tools_keep_the_device_of_the_conversation() {
+        let caller = Toolset::default().with_device("kitchen");
+        assert_eq!(Toolset::default().within(&caller).device.as_deref(), Some("kitchen"));
+        assert_eq!(Toolset::default().within(&Toolset::default()).device, None);
+    }
+
     use super::*;
     use crate::frontend::Silent;
     use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
@@ -1067,7 +1084,7 @@ mod tests {
     }
 
     /// The window comes from rig's model catalog; models it lists without one (most
-    /// Ollama models) have none until `AGENT_CONTEXT_WINDOW` sets it.
+    /// Ollama models) have none until `context_window` sets it.
     #[test]
     fn context_window_comes_from_the_model_catalog() {
         use rig_core::providers::anthropic::{self, AnthropicConfig};

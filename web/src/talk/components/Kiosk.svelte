@@ -3,6 +3,7 @@
   import Clock from "./Clock.svelte";
   import Level from "./Level.svelte";
   import Dialogs from "./Dialogs.svelte";
+  import Widgets from "./Widgets.svelte";
   import SettingsOverlay from "./SettingsOverlay.svelte";
 
   let settingsOpen = $state(false);
@@ -30,6 +31,14 @@
     : "Wake word is off, use the button",
   );
 
+  // The newest words stay in view while the answer grows.
+  let textBox = $state();
+  $effect(() => {
+    view?.transcript;
+    view?.answer;
+    if (textBox) textBox.scrollTop = textBox.scrollHeight;
+  });
+
   function tap() {
     current()?.resume();
     current()?.controller.pttTap();
@@ -51,28 +60,42 @@
     </div>
   {/if}
 
-  <section class="stage">
-    {#if phase === "idle"}
-      <Clock />
-    {:else if phase === "listening"}
-      <Level level={view.level} active={view.speech} />
-      <div class="heading">{heading}</div>
-    {:else if phase === "thinking"}
-      <div class="spinner"></div>
-      <div class="heading">{heading}</div>
-    {:else}
-      <div class="bars"><i></i><i></i><i></i><i></i><i></i></div>
-      <div class="heading">{heading}</div>
-    {/if}
+  <!-- While busy or showing text the indicator sits at the top (one line of heading, a fixed size per phase) and
+       the text grows below it, so that nothing moves while words come in. -->
+  <section class="stage" class:busy={phase !== "idle" || !!(view?.transcript || view?.answer)}>
+    <div class="indicator">
+      {#if phase === "idle"}
+        <Clock />
+      {:else if phase === "listening"}
+        <Level level={view.level} active={view.speech} />
+        <div class="heading">{heading}</div>
+      {:else if phase === "thinking"}
+        <div class="spinner"></div>
+        <div class="heading">{heading}</div>
+      {:else}
+        <div class="bars"><i></i><i></i><i></i><i></i><i></i></div>
+        <div class="heading">{heading}</div>
+      {/if}
+    </div>
 
     {#if view?.transcript || view?.answer}
-      <div class="text">
+      <div class="text" bind:this={textBox}>
         {#if view.transcript}<p class="you">{view.transcript}</p>{/if}
         {#if view.answer}<p class="answer">{view.answer}</p>{/if}
       </div>
     {/if}
     {#if view?.notice}<p class="notice">{view.notice}</p>{/if}
   </section>
+
+  <Widgets
+    widgets={view?.widgets ?? []}
+    offset={view?.clockOffset ?? 0}
+    media={() => current()?.media}
+    mediaHosts={view?.mediaHosts ?? []}
+    blocked={view?.mediaBlocked ?? []}
+    hold={phase === "thinking" || phase === "speaking"}
+    muted={view?.alarmMuted ?? false}
+    onaction={(id, action) => current()?.controller.widgetEvent(id, action)} />
 
   <footer>
     <div class="hint">{hint}</div>
@@ -95,8 +118,11 @@
   .banner { display: flex; align-items: center; gap: 18px; justify-content: center; padding: 10px 18px; border-radius: 16px; background: var(--surface); color: var(--warn); }
   .banner button { min-height: 52px; }
   .stage { flex: 1; min-height: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2.5vh; text-align: center; overflow: hidden; }
-  .heading { font-size: min(7vw, 7vh); font-weight: 500; }
-  .text { max-width: 1100px; width: 100%; max-height: 38vh; overflow: auto; display: flex; flex-direction: column; gap: 10px; user-select: text; }
+  .stage.busy { justify-content: flex-start; }
+  .indicator { flex: none; max-width: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2.5vh; }
+  .stage.busy .indicator { margin-top: 3vh; }
+  .heading { max-width: 100%; font-size: min(7vw, 7vh); line-height: 1.3; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .text { flex: 0 1 auto; min-height: 0; max-width: 1100px; width: 100%; overflow: auto; display: flex; flex-direction: column; gap: 10px; user-select: text; }
   .text p { margin: 0; }
   .you { color: var(--muted); font-size: min(4.5vw, 4.5vh); }
   .answer { font-size: min(5.5vw, 5.5vh); line-height: 1.3; }

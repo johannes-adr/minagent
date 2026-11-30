@@ -1,5 +1,7 @@
 # Agents, connections and voice (`/talk`): plan
 
+Note: the configuration described here (connections.json, `default` connection, `LLM_*` and `AGENT_*` settings, `.geminikey`) was replaced later: see "Configuration" in the README. Connections are in `settings.json`, keys only in `.env`, the default agent has a profile, state is in `data/`.
+
 Status: all three phases are implemented (the cascade of STT, agent and TTS described below was later replaced by GPT-Live, see [realtime.md](realtime.md)) (see "Phase 1: as built", "Phase 2: as built" and "Phase 3: as built"). Phases are implemented in order; each ends green (`cargo test`, `npm run build` in `web/`).
 
 Goal: several agents with their own instructions, tools, skills and models; one of them can be spoken to from a Raspberry Pi with a screen (Chromium kiosk) as an Alexa replacement. minagent runs on a server, not on the Pi. Wake word runs locally in the browser; STT, LLM and TTS run at a provider (OpenAI first), behind interfaces so that others can be added.

@@ -11,6 +11,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// The directory of the stored conversations, in the data directory.
 pub const DIR: &str = "sessions";
 const TITLE_CHARS: usize = 60;
 

@@ -6,7 +6,7 @@
   import * as api from "../lib/connections.js";
 
   let data = $state(null); // {connections, kinds}
-  let form = $state(null); // {create, name, kind, base_url, api_key, clear, key_set}
+  let form = $state(null); // {create, name, kind, base_url, key_var, api_key, clear, key_set}
   let error = $state("");
   let saved = $state("");
 
@@ -17,17 +17,17 @@
   }
   onMount(load);
 
-  const blank = () => ({ create: true, name: "", kind: "openai", base_url: "", api_key: "", clear: false, key_set: false });
+  const blank = () => ({ create: true, name: "", kind: "openai", base_url: "", key_var: "", api_key: "", clear: false, key_set: false });
   function edit(c) {
-    form = { create: false, name: c.name, kind: c.kind, base_url: c.base_url ?? "", api_key: "", clear: false, key_set: c.key_set };
+    form = { create: false, name: c.name, kind: c.kind, base_url: c.base_url ?? "", key_var: c.key_var ?? "", api_key: "", clear: false, key_set: c.key_set };
     error = ""; saved = "";
   }
   function add() { form = blank(); error = ""; saved = ""; }
 
   async function save() {
     error = ""; saved = "";
-    const body = { create: form.create, name: form.name.trim(), kind: form.kind, base_url: form.base_url.trim() };
-    // Left empty the stored key stays; "" removes it.
+    const body = { create: form.create, name: form.name.trim(), kind: form.kind, base_url: form.kind === "gemini" ? "" : form.base_url.trim(), key_var: form.key_var.trim() };
+    // Left empty the stored key stays; "" removes it. The key is written to .env, never to the settings.
     if (form.clear) body.api_key = "";
     else if (form.api_key.trim()) body.api_key = form.api_key.trim();
     try {
@@ -48,8 +48,9 @@
   <h2>Connections</h2>
   <p class="intro">
     Access to a provider, by name. An agent uses one with <code>llm: &lt;connection&gt;/&lt;model&gt;</code>, e.g.
-    <code>openai/gpt-5.5-mini</code>. The settings above are the connection <code>default</code>. Saved at once to
-    <code>connections.json</code>; keys are never shown again.
+    <code>openai/gpt-5.5-mini</code> or <code>gemini/gemini-3.5-flash</code> (<code>live: gemini/…</code> uses the key of
+    a gemini connection, too). Saved at once to <code>settings.json</code>; a key is written to <code>.env</code> under
+    the variable's name and never shown again.
   </p>
   {#if chat.busy}<div class="note">The agent is working: connections can be changed once it has finished.</div>{/if}
   {#if error}<div class="error">{error}</div>{/if}
@@ -61,7 +62,7 @@
         <code class="name">{c.name}</code>
         <span class="badge">{c.kind}</span>
         {#if c.base_url}<span class="url">{c.base_url}</span>{/if}
-        <span class="badge" class:set={c.key_set}>{c.key_set ? "key set" : "no key"}</span>
+        <span class="badge" class:set={c.key_set}>{c.key_set ? "key set" : "no key"}{c.key_var ? ` · ${c.key_var}` : ""}</span>
         <span class="spacer"></span>
         <button class="link" disabled={chat.busy} onclick={() => edit(c)}>Edit</button>
         <button class="link bad" disabled={chat.busy} onclick={() => remove(c)}>Delete</button>
@@ -80,7 +81,10 @@
           {#each data?.kinds ?? [] as kind}<option value={kind}>{kind}</option>{/each}
         </select>
       </label>
-      <label><span>Base URL</span><input bind:value={form.base_url} placeholder="provider default (optional)" /></label>
+      {#if form.kind !== "gemini"}
+        <label><span>Base URL</span><input bind:value={form.base_url} placeholder="provider default (optional)" /></label>
+      {/if}
+      <label><span>Key variable</span><input bind:value={form.key_var} placeholder="name in .env, e.g. OPENAI_API_KEY (optional)" /></label>
       <label>
         <span>API key</span>
         <input type="password" autocomplete="off" bind:value={form.api_key} disabled={form.clear}
@@ -114,7 +118,7 @@
   .link { border: 0; background: none; color: var(--muted); font-size: 12px; padding: 0 4px; text-decoration: underline; }
   .link:hover:not(:disabled) { color: var(--text); } .link.bad:hover:not(:disabled) { color: var(--bad); }
   form { display: flex; flex-direction: column; gap: 10px; max-width: 560px; margin-top: 8px; }
-  label { display: flex; align-items: center; gap: 12px; } label > span { width: 80px; flex: none; color: var(--muted); font-size: 13px; }
+  label { display: flex; align-items: center; gap: 12px; } label > span { width: 96px; flex: none; color: var(--muted); font-size: 13px; }
   input, select { padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); color: var(--text); font: inherit; flex: 1; min-width: 0; }
   input:focus, select:focus { outline: 0; border-color: var(--accent); }
   .check { font-size: 13px; } .check input { flex: none; }

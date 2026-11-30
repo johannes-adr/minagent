@@ -8,3 +8,7 @@ hooks.json
 auth.json
 connections.json
 devices.json
+settings.json
+data
+*.old
+.geminikey
