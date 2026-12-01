@@ -1,12 +1,13 @@
 // Widgets: plain HTML that scripts on the server show on the kiosk (see src/frontend/talk.rs).
 // The page treats it as untrusted: `sanitize` rebuilds it from a small whitelist (no scripts,
-// styles, links or event handlers), and the only behaviour comes from three generic
-// conventions: `<time data-countdown>`, `<time data-clock>` and `<button data-action>`.
-// Media is the exception that loads from outside: `<video data-src>` and `<audio data-src>`
-// stay only for an https URL on one of the configured `media_hosts` (the server's setting
-// `talk.media_hosts`); the page itself makes the real element from them (see media.js).
+// styles, links or event handlers), and the only behaviour comes from generic conventions:
+// `<time data-countdown>`, `<time data-clock>`, `<time data-day>` and `<button data-action>`.
+// Media is the exception that loads from outside: `<video data-src>`, `<audio data-src>` and
+// `<img data-src>` stay only for an https URL on one of the configured `media_hosts` (the
+// server's setting `talk.media_hosts`). The page itself makes the real video and audio elements
+// (see media.js); an image becomes `<img src>` here.
 
-const TIME = ["data-countdown", "data-clock", "datetime"];
+const TIME = ["data-countdown", "data-clock", "data-day", "datetime"];
 /** The tags that may stay, and their attributes. */
 const ALLOWED = {
   div: [], p: [], span: [], h1: [], h2: [], h3: [], ul: [], ol: [], li: [], strong: [], em: [], br: [],
@@ -14,6 +15,7 @@ const ALLOWED = {
   button: ["data-action"],
   video: ["data-src", "data-on-ended"],
   audio: ["data-src", "data-on-ended"],
+  img: ["data-src"],
 };
 const MEDIA = new Set(["video", "audio"]);
 const VOID = new Set(["br"]);
@@ -59,7 +61,7 @@ function attributes(tag, raw, hosts) {
 
 /**
  * `html` rebuilt from the whitelist: other tags are dropped (their text stays), scripts and styles
- * with their content. `mediaHosts` are the hosts a `<video>` or `<audio>` may load from; one with
+ * with their content. `mediaHosts` are the hosts a `<video>`, `<audio>` or `<img>` may load from; one with
  * another source, or none, is dropped.
  */
 export function sanitize(html, { mediaHosts = [] } = {}) {
@@ -87,6 +89,10 @@ export function sanitize(html, { mediaHosts = [] } = {}) {
       const at = open.lastIndexOf(name);
       if (at < 0) continue;
       out += open.splice(at).reverse().map((n) => `</${n}>`).join("");
+    } else if (name === "img") {
+      // Void; without an allowed source it is dropped.
+      const kept = attributes(name, raw ?? "", mediaHosts);
+      if (kept.includes(" data-src=")) out += `<img${kept.replace(" data-src=", " src=")} alt="">`;
     } else if (VOID.has(name)) {
       out += `<${name}>`;
     } else if (MEDIA.has(name)) {
@@ -129,6 +135,21 @@ export function clockText(target, now, locale) {
   return sameDay ? time : `${at.toLocaleDateString(locale, { weekday: "short" })} ${time}`;
 }
 
+/** The day of `target` relative to now: "Heute", "Morgen", the weekday within a week, else the date. */
+export function dayText(target, now, locale) {
+  const midnight = (t) => {
+    const d = new Date(t);
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  };
+  const days = Math.round((midnight(target) - midnight(now)) / 86400000);
+  const at = new Date(target);
+  let text;
+  if (days >= 0 && days <= 1) text = new Intl.RelativeTimeFormat(locale, { numeric: "auto" }).format(days, "day");
+  else if (days > 1 && days < 7) text = at.toLocaleDateString(locale, { weekday: "long" });
+  else text = at.toLocaleDateString(locale, { day: "numeric", month: "short" });
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
 /** Writes the current text into the countdowns and clocks below `root`; `offset` is how far the server's clock is ahead. */
 export function tick(root, offset = 0, now = Date.now()) {
   const server = now + offset;
@@ -139,5 +160,9 @@ export function tick(root, offset = 0, now = Date.now()) {
   for (const el of root.querySelectorAll("time[data-clock]")) {
     const target = parseTime(el.getAttribute("data-clock"));
     if (target !== null) el.textContent = clockText(target, server);
+  }
+  for (const el of root.querySelectorAll("time[data-day]")) {
+    const target = parseTime(el.getAttribute("data-day"));
+    if (target !== null) el.textContent = dayText(target, server);
   }
 }

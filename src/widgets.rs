@@ -85,12 +85,12 @@ pub fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_ID && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
 }
 
-/// The `data-src` of every `<video>` and `<audio>` in `html`. The page builds the real media
+/// The `data-src` of every `<video>`, `<audio>` and `<img>` in `html`. The page builds the real
 /// element from it, so this is what a widget makes the device load.
 pub fn media_sources(html: &str) -> Vec<String> {
     let lower = html.to_ascii_lowercase();
     let mut sources = Vec::new();
-    for tag in ["<video", "<audio"] {
+    for tag in ["<video", "<audio", "<img"] {
         let mut from = 0;
         while let Some(at) = lower[from..].find(tag) {
             let start = from + at + tag.len();
@@ -135,7 +135,7 @@ pub fn media_allowed(source: &str, hosts: &[String]) -> bool {
         && url.host_str().is_some_and(|host| hosts.iter().any(|h| h.eq_ignore_ascii_case(host)))
 }
 
-/// Refuses a widget whose video or audio is not on an allowed host, naming the setting, so
+/// Refuses a widget whose video, audio or image is not on an allowed host, naming the setting, so
 /// that the script (and the model behind it) learns what to ask the user for.
 pub fn check_media(html: &str, hosts: &[String]) -> Result<(), String> {
     for source in media_sources(html) {
@@ -247,6 +247,9 @@ mod tests {
     fn media_sources_are_found_in_video_and_audio_tags() {
         let html = r#"<h2>x</h2><VIDEO data-src="https://a.example/v.mp4" data-on-ended="close"></VIDEO><audio class=x data-src='https://b.example/a.mp3'/><videos data-src="https://c/">"#;
         assert_eq!(media_sources(html), ["https://a.example/v.mp4", "https://b.example/a.mp3"]);
+        assert_eq!(media_sources(r#"<img data-src="https://p.example/1.jpg"><imgs data-src="x">"#), ["https://p.example/1.jpg"]);
+        assert!(check_media(r#"<img data-src="https://p.example/1.jpg">"#, &[]).is_err());
+        assert!(check_media(r#"<IMG data-src="https://p.example/1.jpg"/>"#, &["p.example".into()]).is_ok());
         // A media tag without a source is reported as an empty one, so that it is refused.
         assert_eq!(media_sources("<video></video>"), [""]);
         assert!(media_sources("<p data-src=\"https://a.example\">x</p><button data-action=video>x</button>").is_empty());

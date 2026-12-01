@@ -5,7 +5,7 @@
 //! What a script may do later (a scheduled call, a widget's button) is what the call that
 //! asked for it could do ([`Rights`]); a script can't declare rights of its own.
 
-use super::modules::{self, PREFIX};
+use super::modules::{self, INIT, PREFIX};
 use super::{Settings, runtime};
 use crate::schedules::{Fire, NewJob, Repeat, Schedules, When};
 use crate::tools::skills::SkillFilter;
@@ -78,6 +78,29 @@ pub async fn run_schedules() {
     host.schedules.clone().run(fire).await
 }
 
+/// A device connected: calls `ready({}, { device })` of the user's `init.js`, if there is one,
+/// with the hosts of `javascript.allowed_hosts`, writes included: it is the user's own code,
+/// which no script can change (APIs like iCloud's albums read with POST). The jobs and widgets
+/// it creates keep these rights. It runs on every connect, so it should not add a job it
+/// already has.
+pub async fn device_ready(host: Arc<Host>, device: &str) {
+    if !modules::init_path().is_file() {
+        return;
+    }
+    let call = Call {
+        module: INIT.to_owned(),
+        function: "ready".to_owned(),
+        args: json!({}),
+        context: json!({"device": device}),
+        device: Some(device.to_owned()),
+        rights: Rights { hosts: super::settings().allowed_hosts.clone(), writes: true },
+    };
+    let output = invoke_with(Some(host), call).await;
+    if !output.starts_with("ok") {
+        eprintln!("init.js: ready for device {device} failed: {output}");
+    }
+}
+
 /// What a run of a script may reach: set per run.
 #[derive(Default)]
 pub(super) struct Local {
@@ -110,9 +133,12 @@ fn required<'a>(options: &'a Map<String, Value>, key: &str) -> Result<&'a str, S
     text(options, key)?.ok_or(format!("`{key}` is required"))
 }
 
-/// The canonical name of a `skill:` module. Only skills may be called later: a skill is
-/// trusted code (only the approved shell tool changes it), while `work/` is not.
+/// The canonical name of a `skill:` module (or the user's `init.js`). Only these may be called
+/// later: they are trusted code (only the approved shell tool changes them), while `work/` is not.
 fn skill_module(module: &str) -> Result<String, String> {
+    if module == INIT {
+        return Ok(INIT.to_owned());
+    }
     if !module.starts_with(PREFIX) {
         return Err(format!("module {module:?} must be a skill module like skill:<name>/<path>.js (scripts in work/ can't be called later)"));
     }
@@ -412,6 +438,34 @@ mod tests {
         assert_eq!(run("cancel", json!({"id": job_id})).unwrap(), "true");
         assert_eq!(run("cancel", json!({"id": job_id})).unwrap(), "false");
         assert!(run("nope", json!({})).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn init_js_runs_when_a_device_connects_and_can_plan_itself() {
+        let dir = std::env::temp_dir().join(format!("agent_init_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("init.js");
+        let source = r#"
+export function ready(_, ctx) {
+  device.show({ id: "frame", html: `<img data-src="https://p.example/1.jpg"><p>${ctx.device}</p>` });
+  if (!schedule.list({ module: "init.js" }).length) schedule.call({ in: 60, module: "init.js", fn: "next", args: { n: 2 } });
+}
+export function next({ n }) { device.show({ id: "frame", html: `<p>${n}</p>` }); }
+"#;
+        std::fs::write(&file, source).unwrap();
+        *modules::INIT_FILE.lock().unwrap() = Some(file);
+        let (host, fake, _) = rig("init");
+        device_ready(host.clone(), "kitchen").await;
+        device_ready(host.clone(), "kitchen").await;
+        let shown = fake.widgets.lock().unwrap().clone();
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert!(shown[0].1.html.contains("<img"), "{}", shown[0].1.html);
+        // Planned once, however often the device connects, as a call of init.js itself.
+        let jobs = host.schedules.list(Some(INIT));
+        assert_eq!(jobs.len(), 1);
+        assert_eq!((jobs[0].module.as_str(), jobs[0].function.as_str()), ("init.js", "next"));
+        *modules::INIT_FILE.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test(flavor = "multi_thread")]

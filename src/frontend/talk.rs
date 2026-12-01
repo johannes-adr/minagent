@@ -55,7 +55,7 @@ use crate::factory::Factory;
 use crate::harness::Session;
 use crate::sessions::{Choices, Store};
 #[cfg(feature = "javascript")]
-use crate::tools::execute_javascript::{Call, DeviceLink, Host, invoke_with};
+use crate::tools::execute_javascript::{Call, DeviceLink, Host, device_ready, invoke_with};
 use crate::voice::LiveProvider;
 use crate::widgets::{Widget, Widgets};
 use crate::voice::audio::{Resampler, Unpacker, samples_to_le};
@@ -528,6 +528,12 @@ impl Talk {
             "media_hosts": self.factory.config().talk_media_hosts(),
         }));
         connection.hub().resend_widgets();
+        // The user's init.js may show widgets or plan jobs for the device.
+        #[cfg(feature = "javascript")]
+        if let Some(host) = self.host.lock().unwrap().clone() {
+            let device = connection.device.name.clone();
+            tokio::spawn(async move { device_ready(host, &device).await });
+        }
         let conversation = connection.conversation.clone();
         connection.run(stream, writer).await;
         conversation.hub().detach(generation);

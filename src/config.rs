@@ -171,6 +171,7 @@ const KEY_DOCS: &[(&str, &str)] = &[
 /// `execute_javascript` secrets the examples show; scripts and built-in skills use them.
 const SECRET_DOCS: &[(&str, &str)] = &[
     ("AGENT_SECRET_GITHUB", "execute_javascript: a secret named GITHUB as `<host> <Authorization header value>`, e.g. `api.github.com Bearer ghp_xxx`; scripts use it with fetch(..., {secret: \"GITHUB\"}) and never see the value. Add more as AGENT_SECRET_<NAME>"),
+    ("AGENT_SECRET_ICLOUD", "Built-in skill `icloud-calendar`: your Apple ID and an app-specific password (appleid.apple.com → Sign-In and Security → App-Specific Passwords) as `caldav.icloud.com,<pNN-caldav.icloud.com> Basic <base64 of appleid:password>`; the skill's setup() names the second host. Add both hosts to javascript.allowed_hosts to skip approvals"),
     ("AGENT_SECRET_PAPERLESS", "Built-in skill `paperless`: the Paperless-ngx API token (web UI: My Profile) as `<host> Token <token>`, e.g. `paperless.example.com Token 0123abc`. Add the host to javascript.allowed_hosts to skip approvals"),
 ];
 
@@ -718,7 +719,7 @@ impl Config {
             let (host, header) = value
                 .split_once(char::is_whitespace)
                 .filter(|(_, header)| !header.trim().is_empty())
-                .ok_or_else(|| format!("{var} must be `<host> <header value>`"))?;
+                .ok_or_else(|| format!("{var} must be `<host> <header value>` (several hosts comma-separated)"))?;
             let secret = Secret {
                 host: host.to_ascii_lowercase(),
                 value: header.trim().to_owned(),
@@ -923,7 +924,7 @@ mod tests {
     fn malformed_secret_is_an_error_without_the_value() {
         for value in ["api.github.com", "api.github.com   "] {
             let (config, _) = project("badsecret", "{}", &format!("AGENT_SECRET_X='{value}'\n"));
-            assert_eq!(config.javascript().err().unwrap(), "AGENT_SECRET_X must be `<host> <header value>`");
+            assert_eq!(config.javascript().err().unwrap(), "AGENT_SECRET_X must be `<host> <header value>` (several hosts comma-separated)");
         }
     }
 
