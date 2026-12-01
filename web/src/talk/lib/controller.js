@@ -36,7 +36,7 @@ export const DEFAULTS = {
   prerollMs: 500,
   endSilenceMs: 800,
   threshold: 0.5, // wake word
-  bargeIn: true, // speaking over the voice interrupts it (needs echo cancellation)
+  bargeIn: false, // speaking over the voice interrupts it (needs a speakerphone with echo cancellation; the wake word always does)
   bargeMs: 320, // how long that speech has to last
   bargeThreshold: 0.8, // speech probability for it
   mediaBoost: 0.15, // how much higher the wake word threshold is while media plays (the media may sound like it)
@@ -109,6 +109,7 @@ export class Controller {
       wakeScore: 0,
       wake: "off", // off | loading | ready | error
       vad: "off",
+      playback: "", // loopback (echo cancellation knows the voice) | direct, see player.js
     };
   }
 

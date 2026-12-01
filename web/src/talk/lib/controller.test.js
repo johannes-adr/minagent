@@ -172,8 +172,9 @@ describe("the wake word", () => {
 });
 
 describe("speaking over the voice", () => {
+  // Off by default (the voice would hear itself without a speakerphone): these turn it on.
   const speaking = async () => {
-    const r = rig();
+    const r = rig({ bargeIn: true });
     r.c.handleMessage({ type: "audio_start", seq: 1 });
     r.c.handleMessage({ type: "audio_end", seq: 1 });
     r.c.handleMessage({ type: "text", text: "Antwort" });
@@ -193,6 +194,16 @@ describe("speaking over the voice", () => {
     r.vad.next = 0;
     await r.mic(30);
     expect(r.types()).toContain("end");
+  });
+
+  it("is off by default: the voice heard through the microphone does not interrupt it", async () => {
+    const r = rig();
+    r.c.handleMessage({ type: "audio_start", seq: 1 });
+    r.c.set({ phase: "speaking" });
+    r.vad.next = 0.95;
+    await r.mic(12);
+    expect(r.types()).not.toContain("cancel");
+    expect(r.state.phase).toBe("speaking");
   });
 
   it("ignores a short noise and does nothing when it is turned off", async () => {

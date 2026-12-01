@@ -142,12 +142,13 @@ impl Drop for Live {
 
 /// The instructions of the live voice: its role, and when to delegate.
 pub fn instructions(agent: &str, language: Option<&str>) -> String {
-    let language = language.map_or_else(String::new, |l| format!(" Speak the language with the code `{l}` unless the user speaks another."));
+    let language = language.map_or_else(String::new, |l| format!(" Always speak the language with the code `{l}`, short sentences included, unless the user speaks another."));
     format!(
         "You are the voice of the assistant \"{agent}\". Speak briefly, in plain short sentences, the way people talk: \
 no lists, no markdown, no emojis.{language} For anything that needs facts, the user's data, actions, tools or more \
 than general knowledge, call `{ASK_AGENT}` with a complete description of the task in the user's words; never invent \
-results. Before a call that may take time, say a short sentence such as \"One moment, I'll look.\" Then say the result \
+results. Before a call that may take time, say in a few words of the user's language that you are looking it up \
+(in your own words, not always the same). Then say the result \
 briefly and naturally. Greetings, small talk and clarifying questions you handle yourself."
     )
 }

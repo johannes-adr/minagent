@@ -4,6 +4,7 @@ import captureUrl from "../worklets/capture.worklet.js?worker&url";
 import playbackUrl from "../worklets/playback.worklet.js?worker&url";
 import { Controller } from "./controller.js";
 import { Media } from "./media.js";
+import { loopback } from "./loopback.js";
 import { Player } from "./player.js";
 import { socketUrl } from "./protocol.js";
 import { TalkSocket } from "./socket.js";
@@ -22,6 +23,9 @@ export class Engine {
       createContext: (rate) => new AudioContext({ sampleRate: rate }),
       workletUrl: playbackUrl,
       onDrained: () => this.controller.onDrained(),
+      // Through WebRTC so that echo cancellation hears the voice too (see loopback.js).
+      loopback: globalThis.RTCPeerConnection ? (stream) => loopback(stream) : null,
+      onMode: (playback) => this.controller?.set({ playback }),
     });
     this.controller = new Controller(
       {
@@ -31,7 +35,7 @@ export class Engine {
         pauseMedia: () => this.media.pause(),
         onState,
       },
-      { threshold: settings.threshold, bargeIn: settings.bargeIn !== false },
+      { threshold: settings.threshold, bargeIn: settings.bargeIn === true },
     );
     // The video and audio of widgets; the Widgets component hands it what it renders.
     this.media = new Media({
