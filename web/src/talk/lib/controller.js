@@ -109,6 +109,7 @@ export class Controller {
       wakeScore: 0,
       wake: "off", // off | loading | ready | error
       vad: "off",
+      playback: "", // loopback (echo cancellation knows the voice) | direct, see player.js
     };
   }
 
