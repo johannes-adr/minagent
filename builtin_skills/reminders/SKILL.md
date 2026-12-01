@@ -41,6 +41,8 @@ console.log(JSON.stringify(remind({ in: 3600, text: "die Wäsche aufhängen" }))
 - At most a year ahead. `lang` is `"de"` (default) or `"en"`.
 - To cancel "the reminder" without an id call `list()` first; one match: cancel it; several: ask
   which.
+- Until it is due a reminder is listed in the widget **Demnächst** on the device (with the
+  calendar's appointments, if the icloud-calendar agenda runs); nothing to do for that.
 - A reminder stays on the screen until the user presses **Erledigt**. One that came due while the
   agent was off is said as late.
 - When the user says "Erledigt", "Stopp", "Ist gut", "Danke" while a reminder is shown (or was

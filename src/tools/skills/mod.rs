@@ -45,6 +45,10 @@ const BUILTIN: &[(&str, &str)] = &[
     builtin!("timers-alarms/scripts/timers.js"),
     builtin!("reminders/SKILL.md"),
     builtin!("reminders/scripts/reminders.js"),
+    builtin!("icloud-album/SKILL.md"),
+    builtin!("icloud-album/scripts/album.js"),
+    builtin!("icloud-calendar/SKILL.md"),
+    builtin!("icloud-calendar/scripts/calendar.js"),
 ];
 
 /// Paths (below [`DIR`]) of the files of built-in skills. They are rewritten on startup, so
@@ -367,7 +371,7 @@ mod tests {
         let skills = Skills::load(&dir).unwrap();
         assert!(skills.warnings.is_empty(), "{:?}", skills.warnings);
         let names: Vec<_> = skills.skills.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["creating-skills", "paperless", "reminders", "tagesschau", "timers-alarms"]);
+        assert_eq!(names, ["creating-skills", "icloud-album", "icloud-calendar", "paperless", "reminders", "tagesschau", "timers-alarms"]);
         for (path, _) in BUILTIN {
             assert!(dir.join(path).is_file(), "{path}");
         }
@@ -395,7 +399,7 @@ mod tests {
         let skills = Skills::load(&dir).unwrap();
         assert!(!dir.join("using-skills").exists());
         let names: Vec<_> = skills.skills.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["creating-skills", "paperless", "reminders", "tagesschau", "timers-alarms"]);
+        assert_eq!(names, ["creating-skills", "icloud-album", "icloud-calendar", "paperless", "reminders", "tagesschau", "timers-alarms"]);
         let _ = fs::remove_dir_all(&dir);
     }
 }
