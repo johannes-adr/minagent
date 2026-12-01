@@ -9,8 +9,8 @@ The page needs no admin login. It asks once for a **device token** and then talk
 - **Idle:** a big clock and the date. The wake word is listened for locally (default "hey jarvis").
 - **Listening:** after the wake word, a tap on the big button, a follow-up window after an answer, or after the agent asked a question. The level ring moves with the microphone. Nothing is sent to the server until the voice activity detector (Silero VAD) hears speech; the half second before is sent too, so the first word is not cut. When you stop speaking (0.8 s of silence) the utterance ends. An utterance is cut off after 30 s.
 - **Thinking / speaking:** the transcript, the tool being run and the words of the voice appear on screen; the voice plays as it is generated.
-- **Barge-in:** saying the wake word while the agent thinks or speaks stops it (`cancel`, playback is flushed) and starts listening; the **Stop** button does the same without listening.
-- **Follow-up:** for 5 s after an answer (10 s after a question) the page listens without wake word.
+- **Barge-in:** saying the wake word while the agent thinks or speaks stops it (`cancel`, playback is flushed) and starts listening; the **Stop** button does the same without listening. Speaking over the voice does it too (on by default, switch off in the page's settings where the microphone hears the voice despite echo cancellation).
+- **Follow-up:** for 3 s after an answer (6 s after a question) the page listens without wake word.
 - **Questions** (`ask_user`) are spoken and shown as a dialog with the options as big buttons; speaking the answer works too. **Approvals** are a dialog with Allow and Deny, never decided by voice.
 - **Settings (the gear):** wake word model (`hey jarvis`, `alexa`, `hey mycroft`, `hey rhasspy`), sensitivity threshold with a live score, and **Unpair**.
 - **Connection:** a dot shows the state; if it is lost the page reconnects with a growing wait (1 s up to 30 s) and has a Retry button. If the server refuses the token the page returns to the pairing screen.
