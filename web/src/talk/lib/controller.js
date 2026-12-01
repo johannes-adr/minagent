@@ -29,14 +29,14 @@ import { Detector, STEP } from "./wakeword.js";
 export const DEFAULTS = {
   wakeTimeoutMs: 8000, // after the wake word: how long to wait for the first word
   tapTimeoutMs: 10000, // after a tap
-  followUpMs: 5000, // after an answer
-  questionMs: 10000, // after the agent asked something
+  followUpMs: 3000, // after an answer
+  questionMs: 6000, // after the agent asked something
   questionWaitMs: 3000, // a question that is not spoken (no audio): listen after this
   maxUtteranceMs: 30000,
   prerollMs: 500,
   endSilenceMs: 800,
   threshold: 0.5, // wake word
-  bargeIn: false, // speaking over the voice interrupts it (needs a speakerphone with echo cancellation; the wake word always does)
+  bargeIn: true, // speaking over the voice interrupts it (needs a speakerphone with echo cancellation; the wake word always does)
   bargeMs: 320, // how long that speech has to last
   bargeThreshold: 0.8, // speech probability for it
   mediaBoost: 0.15, // how much higher the wake word threshold is while media plays (the media may sound like it)

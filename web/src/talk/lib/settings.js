@@ -7,14 +7,14 @@ const KEY = "talk";
 export const THRESHOLD = { min: 0.2, max: 0.95, step: 0.05, default: 0.5 };
 
 /**
- * Version 2: interrupting the voice by speaking (`bargeIn`) is off unless chosen. Without a
- * speakerphone the microphone hears the voice itself and it interrupts itself; the wake word
- * always interrupts. A `bargeIn` saved by version 1 was its old default, so it is not kept.
+ * Version 3: interrupting the voice by speaking (`bargeIn`) is on unless switched off; the
+ * playback loopback lets echo cancellation remove the voice from the microphone. A `bargeIn`
+ * saved by an older version was its old default (off), so it is not kept.
  */
-const VERSION = 2;
+const VERSION = 3;
 
 export function defaults() {
-  return { v: VERSION, token: "", model: DEFAULT_MODEL, threshold: THRESHOLD.default, bargeIn: false };
+  return { v: VERSION, token: "", model: DEFAULT_MODEL, threshold: THRESHOLD.default, bargeIn: true };
 }
 
 export function sanitize(raw) {
