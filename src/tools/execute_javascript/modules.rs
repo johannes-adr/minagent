@@ -1,5 +1,9 @@
 //! ES modules of skills: `import { f } from "skill:<name>/<path>"`, read-only.
 //!
+//! One more module is the user's own `init.js` (specifier `init.js`), in the program's
+//! directory next to `settings.json`: like a skill it is outside the working directory, so a
+//! script can't change it. It imports skills only with `skill:` specifiers.
+//!
 //! Skills live in [`skills_root`], not in the working directory, because the script can
 //! write to the working directory without approval but must never be able to change a skill.
 //! Names are normalized to `skill:<name>/<path>` (no `.`/`..`), so a module is loaded and
@@ -16,7 +20,21 @@ use std::path::PathBuf;
 
 /// The prefix of skill module specifiers and `fs` paths.
 pub(super) const PREFIX: &str = "skill:";
-const ONLY_SKILLS: &str = "only `skill:<name>/<path>` imports are supported";
+/// The specifier, and file name, of the user's `init.js`.
+pub(super) const INIT: &str = "init.js";
+const ONLY_SKILLS: &str = "only `skill:<name>/<path>` imports are supported (and `init.js`)";
+
+#[cfg(test)]
+pub(super) static INIT_FILE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Where the user's `init.js` is: in the program's directory.
+pub(super) fn init_path() -> PathBuf {
+    #[cfg(test)]
+    if let Some(path) = INIT_FILE.lock().unwrap().clone() {
+        return path;
+    }
+    std::env::current_dir().unwrap_or_default().join(INIT)
+}
 
 thread_local! {
     /// The skills the script running on this thread may use. A script runs on one blocking
@@ -85,6 +103,9 @@ fn parse_absolute(spec: &str) -> std::result::Result<(String, Vec<String>), Stri
 
 /// The canonical name of `spec` imported from module `base`.
 pub(super) fn resolve_name(base: &str, spec: &str) -> std::result::Result<String, String> {
+    if spec == INIT {
+        return Ok(INIT.to_owned());
+    }
     let (skill, path) = if spec.starts_with(PREFIX) {
         parse_absolute(spec)?
     } else if base.starts_with(PREFIX) && (spec.starts_with("./") || spec.starts_with("../")) {
@@ -138,6 +159,10 @@ impl Loader for SkillLoader {
         _attributes: Option<ImportAttributes<'js>>,
     ) -> Result<Module<'js, Declared>> {
         let fail = |m: String| Error::new_loading_message(name, m);
+        if name == INIT {
+            let source = std::fs::read(init_path()).map_err(|e| fail(format!("{INIT}: {e}")))?;
+            return Module::declare(ctx.clone(), name, source);
+        }
         if !(name.ends_with(".js") || name.ends_with(".mjs")) {
             return Err(fail("skill modules must be .js or .mjs files".to_owned()));
         }
@@ -167,6 +192,16 @@ mod tests {
         });
         // The filter does not outlive the script.
         assert!(below_root("skill:demo/lib.js").is_ok());
+    }
+
+    #[test]
+    fn init_js_is_a_module_of_its_own() {
+        assert_eq!(resolve_name("script", "init.js").unwrap(), "init.js");
+        assert_eq!(resolve_name("skill:demo/a.js", "init.js").unwrap(), "init.js");
+        // It reaches skills by name only, nothing next to it.
+        assert!(resolve_name("init.js", "./settings.json").is_err());
+        assert!(resolve_name("init.js", "./work/x.js").is_err());
+        assert!(resolve_name("script", "./init.js").is_err());
     }
 
     #[test]

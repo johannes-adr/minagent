@@ -189,7 +189,8 @@ impl Fetch {
                     .secrets
                     .get(name)
                     .ok_or_else(|| format!("unknown secret {name:?}"))?;
-                if secret.host == host {
+                // `host` may list several, comma-separated (iCloud: the login host and the data host).
+                if secret.host.split(',').any(|h| h.trim() == host) {
                     Ok(secret)
                 } else {
                     Err(format!(
@@ -210,7 +211,8 @@ impl Fetch {
         let (url, secret) = self.authorize(url, options.secret.as_deref())?;
         let method = Method::from_bytes(options.method.to_ascii_uppercase().as_bytes())
             .map_err(|_| format!("invalid method {:?}", options.method))?;
-        let changes = !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
+        // WebDAV's PROPFIND and REPORT only read (CalDAV queries).
+        let changes = !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS) && !matches!(method.as_str(), "PROPFIND" | "REPORT");
         if changes && !self.writes {
             return Err(format!(
                 "this call is read-only, so the {method} request to {url} failed; to change data, \
@@ -391,6 +393,11 @@ mod tests {
         let err = |url, name| f.authorize(url, Some(name)).err().unwrap();
         assert!(err("https://other.com/", "GITHUB").contains("may only be sent to api.github.com"));
         assert!(err("https://other.com/", "NOPE").contains("unknown secret"));
+        // Several hosts, comma-separated.
+        let f = fetch(&["caldav.icloud.com", "p1-caldav.icloud.com", "x.com"], &[("ICLOUD", "caldav.icloud.com,p1-caldav.icloud.com", "Basic x")]);
+        assert!(f.authorize("https://caldav.icloud.com/", Some("ICLOUD")).is_ok());
+        assert!(f.authorize("https://p1-caldav.icloud.com:443/1/calendars/", Some("ICLOUD")).is_ok());
+        assert!(f.authorize("https://x.com/", Some("ICLOUD")).is_err());
     }
 
     #[test]

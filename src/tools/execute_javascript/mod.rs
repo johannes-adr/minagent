@@ -11,7 +11,7 @@ mod host;
 mod modules;
 mod runtime;
 
-pub use host::{Call, DeviceLink, Host, connect, invoke_with, run_schedules};
+pub use host::{Call, DeviceLink, Host, connect, device_ready, invoke_with, run_schedules};
 
 use crate::harness::{Approval, Context, ToolPolicy};
 use crate::tools::process::format_output;

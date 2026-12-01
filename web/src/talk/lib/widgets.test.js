@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { clockText, countdownText, mediaAllowed, parseTime, sanitize, tick } from "./widgets.js";
+import { clockText, countdownText, dayText, mediaAllowed, parseTime, sanitize, tick } from "./widgets.js";
 
 describe("sanitize", () => {
   it("keeps the simple markup of a widget", () => {
@@ -66,6 +66,16 @@ describe("media", () => {
     expect(sanitize('<video data-src="https://evil.example/a.mp4"><source src="https://evil.example/b.mp4">sorry</video>', { mediaHosts: hosts })).toBe("sorry");
   });
 
+  it("turns an image from an allowed host into <img src>, and drops any other", () => {
+    expect(sanitize('<p>a</p><img data-src="https://cdn.example/p/1.jpg" src="https://evil.example/x.png" onerror="x()" alt="y"><p>b</p>', { mediaHosts: hosts }))
+      .toBe('<p>a</p><img src="https://cdn.example/p/1.jpg" alt=""><p>b</p>');
+    expect(sanitize('<img data-src="https://cdn.example/1.jpg"/></img>', { mediaHosts: hosts })).toBe('<img src="https://cdn.example/1.jpg" alt="">');
+    for (const src of ["https://evil.example/1.jpg", "http://cdn.example/1.jpg", "data:image/png;base64,AAAA", "javascript:alert(1)"]) {
+      expect(sanitize(`<img data-src="${src}">x`, { mediaHosts: hosts }), src).toBe("x");
+    }
+    expect(sanitize('<img src="https://cdn.example/1.jpg">x', { mediaHosts: hosts })).toBe("x");
+  });
+
   it("allows nothing else on media: no src, controls, poster or handlers", () => {
     const html = '<video src="https://cdn.example/a.mp4" data-src="https://cdn.example/a.mp4" autoplay controls poster="https://evil.example/p.png" onerror="x()" data-on-ended="a b"></video>';
     expect(sanitize(html, { mediaHosts: hosts })).toBe('<video data-src="https://cdn.example/a.mp4"></video>');
@@ -102,6 +112,8 @@ describe("times", () => {
     const now = new Date(2026, 11, 1, 6, 0).getTime();
     expect(clockText(new Date(2026, 11, 1, 7, 5).getTime(), now, "en")).toBe("07:05");
     expect(clockText(new Date(2026, 11, 2, 7, 5).getTime(), now, "en")).toBe("Wed 07:05");
+    const day = (d) => dayText(new Date(2026, 11, d).getTime(), now, "de");
+    expect([day(1), day(2), day(4), day(20)]).toEqual(["Heute", "Morgen", "Freitag", "20. Dez."]);
   });
 
   it("writes the texts into the elements of a widget, corrected by the server's clock", () => {
